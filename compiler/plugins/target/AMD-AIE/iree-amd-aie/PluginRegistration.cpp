@@ -91,6 +91,20 @@ struct AMDAIESession
     passManager.addPass(AMDAIE::createAMDAIEAssignDeviceAffinitiesPass());
   }
 
+  void extendPreFormDispatchRegionsPassPipeline(
+      OpPassManager &passManager) override {
+    // Root-based placement: tag the dispatch roots with their device right
+    // before dispatch region formation, so the dispatches formed around them
+    // carry it to the Flow-phase placement.
+    if (!options.rootPlacement.empty()) {
+      AMDAIE::AMDAIEAnnotateRootDevicesOptions rootOptions;
+      rootOptions.kinds = options.rootPlacement;
+      rootOptions.npuFusion = options.rootPlacementNpuFusion;
+      passManager.addPass(
+          AMDAIE::createAMDAIEAnnotateRootDevicesPass(rootOptions));
+    }
+  }
+
   void extendStreamTransformPassPipeline(OpPassManager &passManager) override {
     // Resolve optimal<[...]> buffer owners from stream.topology (replaces the
     // runtime "amdxdna" rule). No-op without a topology or on ties.
@@ -111,6 +125,7 @@ struct AMDAIESession
     AMDAIE::AMDAIEAssignDeviceAffinitiesOptions placementOptions;
     placementOptions.placementMap = options.placementMap;
     placementOptions.acceleratePooling = options.acceleratePooling;
+    placementOptions.useRootAnnotations = !options.rootPlacement.empty();
     passManager.addPass(
         AMDAIE::createAMDAIEAssignDeviceAffinitiesPass(placementOptions));
     // Fold a constant bias fused into an NPU contraction dispatch into K, so

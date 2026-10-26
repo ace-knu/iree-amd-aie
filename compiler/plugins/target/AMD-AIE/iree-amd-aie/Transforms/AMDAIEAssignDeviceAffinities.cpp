@@ -132,6 +132,33 @@ static bool executableIsContractionOrConv(IREE::Flow::ExecutableOp exe,
   return found || (foundPooling && poolingOnly);
 }
 
+/// Device chosen for `exe` by AMDAIEAnnotateRootDevices: the
+/// `dispatch_creation.root_device` of the ops inside it. Returns null if none
+/// carries one, and failure if two disagree (two roots on different devices fused into
+/// one dispatch).
+static FailureOr<IREE::HAL::DeviceAffinityAttr> getRootAffinity(
+    IREE::Flow::ExecutableOp exe) {
+  IREE::HAL::DeviceAffinityAttr found;
+  bool conflict = false;
+  exe.walk([&](Operation *op) {
+    auto affinity = op->getAttrOfType<IREE::HAL::DeviceAffinityAttr>(
+        "dispatch_creation.root_device");
+    if (!affinity) return WalkResult::advance();
+    if (found && found != affinity) {
+      conflict = true;
+      return WalkResult::interrupt();
+    }
+    found = affinity;
+    return WalkResult::advance();
+  });
+  if (conflict) {
+    exe.emitError("roots placed on different devices were fused into one "
+                  "dispatch");
+    return failure();
+  }
+  return found;
+}
+
 //===----------------------------------------------------------------------===//
 // placement-map (experiment, default empty = off)
 //
@@ -368,6 +395,16 @@ void AMDAIEAssignDeviceAffinitiesPass::runOnOperation() {
   for (auto exe : moduleOp.getOps<IREE::Flow::ExecutableOp>())
     executableIsAccel[exe.getSymName()] =
         executableIsContractionOrConv(exe, acceleratePooling);
+  // use-root-annotations: the device each executable's root was tagged with
+  // before dispatch region formation (null: no tagged root -> host).
+  DenseMap<StringRef, IREE::HAL::DeviceAffinityAttr> executableRootAffinity;
+  if (useRootAnnotations) {
+    for (auto exe : moduleOp.getOps<IREE::Flow::ExecutableOp>()) {
+      FailureOr<IREE::HAL::DeviceAffinityAttr> affinity = getRootAffinity(exe);
+      if (failed(affinity)) return signalPassFailure();
+      executableRootAffinity[exe.getSymName()] = *affinity;
+    }
+  }
   unsigned accelIdx = 0;
   DenseSet<Attribute> usedRefs;
   // placement-map (experiment, default empty): only consulted inside the
@@ -413,6 +450,19 @@ void AMDAIEAssignDeviceAffinitiesPass::runOnOperation() {
         return;
       }
       // No rule matched: fall through to the default below.
+    }
+    if (useRootAnnotations) {
+      DeviceInfo target = hostTarget;
+      for (SymbolRefAttr entryPoint : dispatchOp.getEntryPointRefs()) {
+        auto affinity = executableRootAffinity.lookup(
+            entryPoint.getRootReference().getValue());
+        if (!affinity) continue;
+        for (const DeviceInfo &d : accelerators)
+          if (d.ref == affinity.getDevice()) target = d;
+      }
+      usedRefs.insert(target.ref);
+      dispatchOp->setAttr("stream.affinity", affinityFor(target.ref));
+      return;
     }
     bool onAccel = false;
     for (SymbolRefAttr entryPoint : dispatchOp.getEntryPointRefs()) {

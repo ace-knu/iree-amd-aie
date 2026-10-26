@@ -46,6 +46,7 @@ iree_cc_library(
     "AMDAIEAddLoweringStrategy.cpp"
     "AMDAIEAcquireReleaseToUseLock.cpp"
     "AMDAIEAnnotateInputDevices.cpp"
+    "AMDAIEAnnotateRootDevices.cpp"
     "AMDAIEAssignBDIDs.cpp"
     "AMDAIEAssignBufferAddress.cpp"
     "AMDAIEAssignChannels.cpp"

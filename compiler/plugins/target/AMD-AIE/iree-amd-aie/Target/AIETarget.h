@@ -71,6 +71,14 @@ struct AMDAIEOptions {
   // number / name rules, e.g. "d2=npu;~matmul=gpu;*=cpu" or "@<file>". See the
   // `placement-map` option of AMDAIEAssignDeviceAffinities.
   std::string placementMap;
+  // Root-based placement (default empty = off, the contraction/conv rule
+  // above stays). Comma-separated root kinds (contraction, softmax, reduction,
+  // other) that are placed on the NPU before dispatch region formation; every
+  // dispatch whose root is not one of them goes to the host.
+  std::string rootPlacement;
+  // With rootPlacement: which non-root ops may be fused into an NPU root's
+  // dispatch (none / elementwise). See AMDAIEAnnotateRootDevices.
+  std::string rootPlacementNpuFusion{"none"};
   bool enableCoalescingLoops{false};
   bool enableCollapsingUnitDims{false};
   OutliningStrategy enableFunctionOutlining{OutliningStrategy::Balanced};
@@ -215,6 +223,28 @@ struct AMDAIEOptions {
             "Devices: npu, gpu, cpu (first amd-aie / vulkan-spirv / llvm-cpu "
             "device) or @<device global>. Unmatched dispatches are placed as "
             "before. Prints the placement to stderr. Empty = off."));
+
+    binder.opt<std::string>(
+        "iree-amdaie-root-placement", rootPlacement, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Root-based device placement: comma-separated dispatch root kinds "
+            "(contraction, softmax, reduction, other) to place on the NPU. "
+            "Roots are tagged right before dispatch region formation; the "
+            "Flow-phase placement then follows the tags and puts "
+            "every other dispatch on the host. Empty = off (contraction/conv "
+            "dispatches go to the accelerators)."));
+
+    binder.opt<std::string>(
+        "iree-amdaie-root-placement-npu-fusion", rootPlacementNpuFusion,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-root-placement: which non-root ops may be "
+            "fused into an NPU root's dispatch. none (default: the dispatch "
+            "is the root alone, what amd-aie codegen supports for "
+            "contractions today) or elementwise (every all-parallel "
+            "linalg.generic). Dispatches rooted on the host fuse as usual. "
+            "Replaces --iree-dispatch-creation-no-fuse-into-contraction-conv-"
+            "roots, which also stops host dispatches from fusing."));
 
     binder.opt<bool>(
         "iree-amd-aie-enable-chess-for-ukernel", useChessForUKernel,

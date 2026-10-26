@@ -98,6 +98,11 @@ std::unique_ptr<Pass> createAMDAIEAssignDeviceAffinitiesPass(
     AMDAIEAssignDeviceAffinitiesOptions options = {});
 std::unique_ptr<Pass> createAMDAIEResolveBufferOwnerPass();
 
+/// Create a pass that, before dispatch region formation, tags root-like ops
+/// with their kind and (for the selected kinds) the NPU affinity.
+std::unique_ptr<Pass> createAMDAIEAnnotateRootDevicesPass(
+    AMDAIEAnnotateRootDevicesOptions options = {});
+
 /// Create a pass that records per-argument input device IDs
 /// (`amdaie.input_devices`) in the reflection of public entry points.
 std::unique_ptr<Pass> createAMDAIEAnnotateInputDevicesPass();

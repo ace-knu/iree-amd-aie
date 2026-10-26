@@ -98,7 +98,29 @@ def AMDAIEAssignDeviceAffinities :
     Option<"acceleratePooling", "accelerate-pooling", "bool", /*default=*/"false",
       "Count 2-D max pooling (a dispatch of fill + max pooling only) as "
       "accelerator work, placed round-robin on the accelerators like "
-      "contractions/convs. Off: pooling stays on the host.">
+      "contractions/convs. Off: pooling stays on the host.">,
+    Option<"useRootAnnotations", "use-root-annotations", "bool",
+      /*default=*/"false",
+      "Place each dispatch on the device in the dispatch_creation.root_device "
+      "of an op inside it (set by AMDAIEAnnotateRootDevices before dispatch region "
+      "formation) instead of the contraction/conv rule; dispatches without "
+      "one go to the host.">
+  ];
+}
+
+def AMDAIEAnnotateRootDevices :
+    Pass<"iree-amdaie-annotate-root-devices", "ModuleOp"> {
+  let summary = "Before dispatch region formation, tag every dispatch-root-like op with its kind (amdaie.root) and, for the kinds listed in `kinds`, with the NPU affinity (dispatch_creation.root_device) that FormDispatchRegions fuses by and AMDAIEAssignDeviceAffinities later applies to its dispatch; mark the ops an NPU root may absorb (dispatch_creation.fusable_devices).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEAnnotateRootDevicesPass()";
+  let options = [
+    Option<"kinds", "kinds", "std::string", /*default=*/"\"contraction\"",
+      "Comma-separated root kinds placed on the first amd-aie device: "
+      "contraction, softmax, reduction, other.">,
+    Option<"npuFusion", "npu-fusion", "std::string", /*default=*/"\"none\"",
+      "Which non-root ops dispatch region formation may fuse into an NPU "
+      "root's dispatch (dispatch_creation.fusable_devices): none, or "
+      "elementwise (every all-parallel linalg.generic).">
   ];
 }
 
