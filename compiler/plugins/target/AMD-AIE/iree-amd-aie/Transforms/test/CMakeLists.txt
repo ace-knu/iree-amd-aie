@@ -12,6 +12,7 @@ iree_lit_test_suite(
     "aie_link_executables.mlir"
     "annotate_input_devices.mlir"
     "annotate_root_devices.mlir"
+    "expand_float_min_max.mlir"
     "fold_bias_into_reduction.mlir"
     "acquire_release_to_use_lock.mlir"
     "assign_bd_ids.mlir"

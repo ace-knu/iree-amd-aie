@@ -124,6 +124,13 @@ def AMDAIEAnnotateRootDevices :
   ];
 }
 
+def AMDAIEExpandFloatMinMax :
+    Pass<"iree-amdaie-expand-float-min-max", "ModuleOp"> {
+  let summary = "Expand arith float min/max ops (minimumf, maximumf, minnumf, maxnumf) into compare + select, which Peano can select (it has no lowering for the LLVM float min/max intrinsics).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEExpandFloatMinMaxPass()";
+}
+
 def AMDAIEFoldBiasIntoReduction :
     Pass<"iree-amdaie-fold-bias-into-reduction", "ModuleOp"> {
   let summary = "Fold the per-output bias of an NPU contraction into its reduction (K) dimension (K-fold), so its dispatch reads two tensors instead of three; runs after AMDAIEAnnotateRootDevices.";

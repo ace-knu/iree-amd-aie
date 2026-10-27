@@ -1183,6 +1183,9 @@ void addMLIRAIELoweringPasses(OpPassManager &pm,
   pm.addPass(memref::createExpandStridedMetadataPass());
   pm.addPass(createLowerAffinePass());
   pm.addPass(createConvertMathToLLVMPass());
+  // Peano cannot select the LLVM float min/max intrinsics; whatever float
+  // min/max is left (AIEVec took the native vector ones) becomes cmp + select.
+  pm.addPass(createAMDAIEExpandFloatMinMaxPass());
   pm.addPass(createArithToLLVMConversionPass());
   pm.addPass(createCanonicalizerPass());
   pm.addPass(createCSEPass());

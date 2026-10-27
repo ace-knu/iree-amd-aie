@@ -100,6 +100,8 @@ std::unique_ptr<Pass> createAMDAIEResolveBufferOwnerPass();
 
 /// Create a pass that, before dispatch region formation, tags root-like ops
 /// with their kind and (for the selected kinds) the NPU affinity.
+std::unique_ptr<Pass> createAMDAIEExpandFloatMinMaxPass();
+
 std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass();
 
 std::unique_ptr<Pass> createAMDAIEAnnotateRootDevicesPass(
