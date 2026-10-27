@@ -169,6 +169,14 @@ bool isMatmulTransposeB(linalg::LinalgOp linalgOp);
 /// Utility to identify whether a linalg op is a 2D matmul-like op.
 bool is2DMatmulLikeOp(linalg::LinalgOp linalgOp);
 
+/// Returns true if `linalgOp` is a batch matmul by structure: exactly one
+/// batch, M, N and K dimension, and the batch dimension is the outermost
+/// dimension of the LHS, RHS and result. The order of the other two dims of
+/// each operand is free (a transposed LHS/RHS is still batch-matmul-like). A
+/// `linalg.batch_matmul` and a `linalg.generic` with the same indexing maps
+/// both qualify.
+bool isBatchMatmulLike(linalg::LinalgOp linalgOp);
+
 /// Utility to identify whether a linalg op is a 4D matmul-like op.
 bool is4DMatmulLikeOp(linalg::LinalgOp linalgOp);
 

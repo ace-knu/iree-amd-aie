@@ -453,7 +453,7 @@ static LogicalResult setRootConfigForPackPeel4LevelTilingPipeline(
   MLIRContext *context = entryPointFn.getContext();
   unsigned numLoops = linalgOp.getNumLoops();
 
-  bool isBatchMatmul = isa<linalg::BatchMatmulOp>(linalgOp);
+  bool isBatchMatmul = isBatchMatmulLike(linalgOp);
   SmallVector<int64_t> innerPermA = setInnerPermA(isMatmulTransposeA(linalgOp));
   SmallVector<int64_t> innerPermB = setInnerPermB(isMatmulTransposeB(linalgOp));
   SmallVector<int64_t> outerPermA =
@@ -804,7 +804,7 @@ static LogicalResult setRootConfigForPackPeelPipeline(
   SmallVector<int64_t> innerPermA = setInnerPermA(isMatmulTransposeA(linalgOp));
   SmallVector<int64_t> innerPermB = setInnerPermB(isMatmulTransposeB(linalgOp));
   SmallVector<SmallVector<int64_t>> innerPerm = {innerPermA, innerPermB};
-  bool isBatchMatmul = isa<linalg::BatchMatmulOp>(linalgOp);
+  bool isBatchMatmul = isBatchMatmulLike(linalgOp);
   SmallVector<int64_t> outerPermA =
       setOuterPermA(isMatmulTransposeA(linalgOp), isBatchMatmul);
   SmallVector<int64_t> outerPermB =
@@ -816,7 +816,7 @@ static LogicalResult setRootConfigForPackPeelPipeline(
     transposePackIndices.push_back(2);
     unpackEmpty.push_back(true);
     innerPerm.push_back({0, 1});
-    if (isa<linalg::BatchMatmulOp>(linalgOp)) {
+    if (isBatchMatmul) {
       outerPerm.push_back({0, 2, 1});
     } else {
       outerPerm.push_back({1, 0});
@@ -843,7 +843,7 @@ static LogicalResult setRootConfigForPackPeelPipeline(
   // Only the third pack operation has a corresponding unpack operation
   unpackEmpty = {false, false, true};
   innerPerm = {innerPermA, innerPermB, {0, 1}};
-  if (isa<linalg::BatchMatmulOp>(linalgOp)) {
+  if (isBatchMatmul) {
     outerPerm = {{0, 1, 2, 4, 3}, {0, 1, 2, 4, 3}, {0, 1, 2, 4, 3}};
   } else {
     outerPerm = {{0, 1, 3, 2}, {0, 1, 3, 2}, {0, 1, 3, 2}};
@@ -863,7 +863,7 @@ static LogicalResult setRootConfigForPackPeelPipeline(
   // -------------- Set lowering config -------------------
   // ------------------------------------------------------
   SmallVector<int64_t> tileSizeLevel0(numLoops, 0);
-  if (isa<linalg::BatchMatmulOp>(linalgOp)) {
+  if (isBatchMatmul) {
     assert(!batchDims.empty() && "expected batch dims not empty");
     tileSizeLevel0[batchDims[0]] = 1;
   }

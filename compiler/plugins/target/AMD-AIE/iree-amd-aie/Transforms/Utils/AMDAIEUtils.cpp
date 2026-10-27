@@ -425,6 +425,21 @@ bool is6DMatmulLikeOp(linalg::LinalgOp linalgOp) {
   return true;
 }
 
+bool isBatchMatmulLike(linalg::LinalgOp linalgOp) {
+  if (linalgOp.getNumDpsInputs() != 2 || linalgOp.getNumDpsInits() != 1)
+    return false;
+  FailureOr<linalg::ContractionDimensions> dims =
+      linalg::inferContractionDims(linalgOp);
+  if (failed(dims) || dims->batch.size() != 1 || dims->m.size() != 1 ||
+      dims->n.size() != 1 || dims->k.size() != 1)
+    return false;
+  unsigned batch = dims->batch.front();
+  return llvm::all_of(linalgOp.getIndexingMapsArray(), [&](AffineMap map) {
+    return map.getNumResults() == 3 && map.isProjectedPermutation() &&
+           map.getDimPosition(0) == batch;
+  });
+}
+
 /// Utility to identify whether a linalg op is a broad concept matmul op. Here
 /// we don't limit the number of operands in the input and outputs, but the
 /// innermost 3 dimensions must map exactly to a matmul.
