@@ -102,6 +102,10 @@ struct AMDAIESession
       rootOptions.npuFusion = options.rootPlacementNpuFusion;
       passManager.addPass(
           AMDAIE::createAMDAIEAnnotateRootDevicesPass(rootOptions));
+      // NPU-only preprocessing, now that the roots have a device: fold the
+      // bias of a contraction into K so its dispatch reads two tensors.
+      if (options.rootPlacementFoldBias)
+        passManager.addPass(AMDAIE::createAMDAIEFoldBiasIntoReductionPass());
     }
   }
 

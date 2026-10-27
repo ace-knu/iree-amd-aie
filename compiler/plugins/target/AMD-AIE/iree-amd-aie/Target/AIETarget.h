@@ -79,6 +79,9 @@ struct AMDAIEOptions {
   // With rootPlacement: which non-root ops may be fused into an NPU root's
   // dispatch (none / elementwise). See AMDAIEAnnotateRootDevices.
   std::string rootPlacementNpuFusion{"none"};
+  // With rootPlacement: fold the bias of an NPU contraction into K.
+  // See AMDAIEFoldBiasIntoReduction.
+  bool rootPlacementFoldBias{true};
   bool enableCoalescingLoops{false};
   bool enableCollapsingUnitDims{false};
   OutliningStrategy enableFunctionOutlining{OutliningStrategy::Balanced};
@@ -245,6 +248,16 @@ struct AMDAIEOptions {
             "linalg.generic). Dispatches rooted on the host fuse as usual. "
             "Replaces --iree-dispatch-creation-no-fuse-into-contraction-conv-"
             "roots, which also stops host dispatches from fusing."));
+
+    binder.opt<bool>(
+        "iree-amdaie-root-placement-fold-bias", rootPlacementFoldBias,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-root-placement: fold the per-output bias of an "
+            "NPU contraction whose epilogue joins its dispatch into the "
+            "reduction (K) dimension, so the dispatch reads two tensors "
+            "(K-fold). For int8 this drops the requantize/dequantize round "
+            "trip before the bias add. See AMDAIEFoldBiasIntoReduction."));
 
     binder.opt<bool>(
         "iree-amd-aie-enable-chess-for-ukernel", useChessForUKernel,

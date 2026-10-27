@@ -124,6 +124,13 @@ def AMDAIEAnnotateRootDevices :
   ];
 }
 
+def AMDAIEFoldBiasIntoReduction :
+    Pass<"iree-amdaie-fold-bias-into-reduction", "ModuleOp"> {
+  let summary = "Fold the per-output bias of an NPU contraction into its reduction (K) dimension (K-fold), so its dispatch reads two tensors instead of three; runs after AMDAIEAnnotateRootDevices.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEFoldBiasIntoReductionPass()";
+}
+
 def AMDAIEResolveBufferOwner :
     Pass<"iree-amdaie-resolve-buffer-owner", "ModuleOp"> {
   let summary = "Resolve #hal.device.optimal allocation affinities to a single owner using stream.topology (all other candidates must have transparent access to the owner).";

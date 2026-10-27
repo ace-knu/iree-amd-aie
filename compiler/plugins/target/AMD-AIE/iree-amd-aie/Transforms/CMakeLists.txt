@@ -47,6 +47,7 @@ iree_cc_library(
     "AMDAIEAcquireReleaseToUseLock.cpp"
     "AMDAIEAnnotateInputDevices.cpp"
     "AMDAIEAnnotateRootDevices.cpp"
+    "AMDAIEFoldBiasIntoReduction.cpp"
     "AMDAIEAssignBDIDs.cpp"
     "AMDAIEAssignBufferAddress.cpp"
     "AMDAIEAssignChannels.cpp"
