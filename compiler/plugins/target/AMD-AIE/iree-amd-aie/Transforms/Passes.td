@@ -138,6 +138,22 @@ def AMDAIEExpandRoundEven :
       "mlir::iree_compiler::AMDAIE::createAMDAIEExpandRoundEvenPass()";
 }
 
+def AMDAIEApproximateMathFunctions :
+    Pass<"iree-amdaie-approximate-math-functions", ""> {
+  let summary = "Replace transcendental math ops with polynomial approximations.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEApproximateMathFunctionsPass()";
+  let description = [{
+    A core has no libm, so a `math` op that survives codegen has no lowering
+    at all -- GELU's `math.erf` fails LLVM translation outright. Upstream's
+    `iree-codegen-math-transform` fixes that for every other backend, but it
+    also expands `math.roundeven`, whose expansion goes through `copysign`,
+    which peano's aie2p backend cannot legalize and which
+    `iree-amdaie-expand-round-even` already handles a different way. So apply
+    only the polynomial approximations here, and leave the rewrite set alone.
+  }];
+}
+
 def AMDAIEFoldBiasIntoReduction :
     Pass<"iree-amdaie-fold-bias-into-reduction", "ModuleOp"> {
   let summary = "Fold the per-output bias of an NPU contraction into its reduction (K) dimension (K-fold), so its dispatch reads two tensors instead of three; runs after AMDAIEAnnotateRootDevices.";

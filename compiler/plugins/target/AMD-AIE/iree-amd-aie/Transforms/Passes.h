@@ -104,6 +104,9 @@ std::unique_ptr<Pass> createAMDAIEExpandFloatMinMaxPass();
 /// Expand math.roundeven into integer operations on the float bits.
 std::unique_ptr<Pass> createAMDAIEExpandRoundEvenPass();
 
+/// Replace transcendental math ops with polynomial approximations.
+std::unique_ptr<Pass> createAMDAIEApproximateMathFunctionsPass();
+
 std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass();
 
 /// Create a pass that, before dispatch region formation, tags root-like ops
