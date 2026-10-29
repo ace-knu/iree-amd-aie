@@ -131,6 +131,13 @@ def AMDAIEExpandFloatMinMax :
       "mlir::iree_compiler::AMDAIE::createAMDAIEExpandFloatMinMaxPass()";
 }
 
+def AMDAIEExpandRoundEven :
+    Pass<"iree-amdaie-expand-round-even", "ModuleOp"> {
+  let summary = "Expand math.roundeven into exact integer operations on the float bits (Peano has no lowering for the LLVM float rounding intrinsics nor for llvm.copysign).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEExpandRoundEvenPass()";
+}
+
 def AMDAIEFoldBiasIntoReduction :
     Pass<"iree-amdaie-fold-bias-into-reduction", "ModuleOp"> {
   let summary = "Fold the per-output bias of an NPU contraction into its reduction (K) dimension (K-fold), so its dispatch reads two tensors instead of three; runs after AMDAIEAnnotateRootDevices.";

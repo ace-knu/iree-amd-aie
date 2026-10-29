@@ -1182,6 +1182,9 @@ void addMLIRAIELoweringPasses(OpPassManager &pm,
   pm.addPass(createConvertVectorToLLVMPass());
   pm.addPass(memref::createExpandStridedMetadataPass());
   pm.addPass(createLowerAffinePass());
+  // Peano cannot select llvm.roundeven (nor the other float rounding
+  // intrinsics or copysign); round on the integer bits instead.
+  pm.addPass(createAMDAIEExpandRoundEvenPass());
   pm.addPass(createConvertMathToLLVMPass());
   // Peano cannot select the LLVM float min/max intrinsics; whatever float
   // min/max is left (AIEVec took the native vector ones) becomes cmp + select.

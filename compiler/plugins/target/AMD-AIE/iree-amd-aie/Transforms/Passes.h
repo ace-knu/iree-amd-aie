@@ -98,12 +98,16 @@ std::unique_ptr<Pass> createAMDAIEAssignDeviceAffinitiesPass(
     AMDAIEAssignDeviceAffinitiesOptions options = {});
 std::unique_ptr<Pass> createAMDAIEResolveBufferOwnerPass();
 
-/// Create a pass that, before dispatch region formation, tags root-like ops
-/// with their kind and (for the selected kinds) the NPU affinity.
+/// Expand arith float min/max ops into compare + select.
 std::unique_ptr<Pass> createAMDAIEExpandFloatMinMaxPass();
+
+/// Expand math.roundeven into integer operations on the float bits.
+std::unique_ptr<Pass> createAMDAIEExpandRoundEvenPass();
 
 std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass();
 
+/// Create a pass that, before dispatch region formation, tags root-like ops
+/// with their kind and (for the selected kinds) the NPU affinity.
 std::unique_ptr<Pass> createAMDAIEAnnotateRootDevicesPass(
     AMDAIEAnnotateRootDevicesOptions options = {});
 

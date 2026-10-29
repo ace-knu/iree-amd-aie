@@ -48,6 +48,7 @@ iree_cc_library(
     "AMDAIEAnnotateInputDevices.cpp"
     "AMDAIEAnnotateRootDevices.cpp"
     "AMDAIEExpandFloatMinMax.cpp"
+    "AMDAIEExpandRoundEven.cpp"
     "AMDAIEFoldBiasIntoReduction.cpp"
     "AMDAIEAssignBDIDs.cpp"
     "AMDAIEAssignBufferAddress.cpp"
