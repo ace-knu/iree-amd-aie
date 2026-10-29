@@ -172,13 +172,17 @@ class ParameterSetting {
     return {m1Pack, n1Pack, k1Pack};
   }
 
+  /// With `outerLoopsTiledToOne`, an M or N spanning several loops counts only
+  /// its innermost loop (the others are tiled to 1 per workgroup); otherwise
+  /// all of them (an already-packed matmul's outer loops are blocks of it).
   static FailureOr<ParameterSetting> create(linalg::LinalgOp linalgOp,
                                             bool isObjectFifo,
                                             AMDAIEDeviceModel deviceModel,
                                             uint32_t numRows, uint32_t numCols,
                                             uint32_t stackSize,
                                             std::string enableAMDAIEUkernels,
-                                            uint32_t kPackScaleL1 = 1);
+                                            uint32_t kPackScaleL1 = 1,
+                                            bool outerLoopsTiledToOne = false);
 
  private:
   ParameterSetting(uint32_t M0, uint32_t N0, uint32_t K0, uint32_t m0Pack,
@@ -202,7 +206,8 @@ class ParameterSetting {
 FailureOr<ParameterSetting> ParameterSetting::create(
     linalg::LinalgOp linalgOp, bool isObjectFifo, AMDAIEDeviceModel deviceModel,
     uint32_t numRows, uint32_t numCols, uint32_t stackSize,
-    std::string enableAMDAIEUkernels, uint32_t kPackScaleL1) {
+    std::string enableAMDAIEUkernels, uint32_t kPackScaleL1,
+    bool outerLoopsTiledToOne) {
   auto initType =
       llvm::cast<ShapedType>(linalgOp.getDpsInitOperand(0)->get().getType());
   uint32_t nBytesInit = initType.getElementTypeBitWidth() / 8;
@@ -221,11 +226,16 @@ FailureOr<ParameterSetting> ParameterSetting::create(
                            std::multiplies<int64_t>());
   };
 
-  // Get the shape (M, N, K) of the full Matmul operation.
+  // Get the shape (M, N, K) of the full Matmul operation, or, with
+  // `outerLoopsTiledToOne`, of the matmul one workgroup tile computes.
   auto maybeInputDimsAndSizes = getInputDimsAndSizes(linalgOp);
   if (failed(maybeInputDimsAndSizes)) return failure();
-  int64_t M = getTotalSize(maybeInputDimsAndSizes.value().mSizes);
-  int64_t N = getTotalSize(maybeInputDimsAndSizes.value().nSizes);
+  int64_t M = outerLoopsTiledToOne
+                  ? maybeInputDimsAndSizes.value().mSizes.back()
+                  : getTotalSize(maybeInputDimsAndSizes.value().mSizes);
+  int64_t N = outerLoopsTiledToOne
+                  ? maybeInputDimsAndSizes.value().nSizes.back()
+                  : getTotalSize(maybeInputDimsAndSizes.value().nSizes);
   int64_t K = getTotalSize(maybeInputDimsAndSizes.value().kSizes);
 
   // The current ad-hoc algorithm for determining the tiling at level 0 and
@@ -413,6 +423,44 @@ static SmallVector<int64_t> setOuterPermB(bool isMatmulTransposeB,
                               : SmallVector<int64_t>{1, 0};
   }
   return outerPerm;
+}
+
+/// Inner permutation of one operand's packing: the tiles of its packed loops
+/// come out in the order the operand lays those loops out, and are put in the
+/// order `target` ([m k] for A, [n k] for B, [m n] for the result). This is
+/// what `setInnerPermA/B` spell out for the 2D and batch matmul cases.
+static SmallVector<int64_t> getPackInnerPerm(AffineMap map,
+                                             ArrayRef<unsigned> target) {
+  SmallVector<unsigned> inOperandOrder;
+  for (AffineExpr expr : map.getResults()) {
+    unsigned loop = cast<AffineDimExpr>(expr).getPosition();
+    if (llvm::is_contained(target, loop)) inOperandOrder.push_back(loop);
+  }
+  SmallVector<int64_t> perm;
+  for (unsigned loop : target)
+    perm.push_back(llvm::find(inOperandOrder, loop) - inOperandOrder.begin());
+  return perm;
+}
+
+/// Outer permutation of one operand's packing: its loops that are not packed
+/// (batch, and the outer loops of an M or N that spans several) keep their
+/// order in front, followed by `tail`, the operand's packed loops in the order
+/// the pipeline expects ([M K] for A, [N K] for B, [N M] for the result). This
+/// is what `setOuterPermA/B` and the unpack permutations spell out for the 2D
+/// and batch matmul cases.
+static SmallVector<int64_t> getPackOuterPerm(AffineMap map,
+                                             ArrayRef<unsigned> tail) {
+  SmallVector<unsigned> target;
+  for (AffineExpr expr : map.getResults()) {
+    unsigned loop = cast<AffineDimExpr>(expr).getPosition();
+    if (!llvm::is_contained(tail, loop)) target.push_back(loop);
+  }
+  target.append(tail.begin(), tail.end());
+  SmallVector<int64_t> perm;
+  for (unsigned loop : target)
+    perm.push_back(
+        *map.getResultPosition(getAffineDimExpr(loop, map.getContext())));
+  return perm;
 }
 
 //===----------------------------------------------------------------------===//
@@ -756,17 +804,23 @@ static bool takesGemvPipeline(linalg::LinalgOp linalgOp,
   return isGemvLike(linalgOp);
 }
 
+/// With `outerLoopsTiledToOne`, the contraction's M or N may span several
+/// loops of which only the innermost forms the matmul with the others (e.g. a
+/// projection whose result is split into heads): those outer loops are tiled
+/// to 1 per workgroup. Otherwise the outer loops of a multi-loop M or N are
+/// blocks of it (an already-packed matmul) and the tiling goes on the
+/// outermost one, as before.
 static LogicalResult setRootConfigForPackPeelPipeline(
     mlir::FunctionOpInterface entryPointFn, linalg::LinalgOp linalgOp,
     LowerToAIEPassPipeline useLowerToAIEPipeline, AMDAIEDevice targetDevice,
     uint32_t numRows, uint32_t numCols, uint32_t stackSize,
-    std::string enableAMDAIEUkernels) {
+    std::string enableAMDAIEUkernels, bool outerLoopsTiledToOne = false) {
   AMDAIEDeviceModel deviceModel = getDeviceModel(targetDevice);
   bool isObjectFifo =
       useLowerToAIEPipeline == LowerToAIEPassPipeline::ObjectFifo;
-  auto maybePackPeelTiling =
-      ParameterSetting::create(linalgOp, isObjectFifo, deviceModel, numRows,
-                               numCols, stackSize, enableAMDAIEUkernels);
+  auto maybePackPeelTiling = ParameterSetting::create(
+      linalgOp, isObjectFifo, deviceModel, numRows, numCols, stackSize,
+      enableAMDAIEUkernels, /*kPackScaleL1=*/1, outerLoopsTiledToOne);
   if (failed(maybePackPeelTiling)) return failure();
   auto packPeelTiling = maybePackPeelTiling.value();
 
@@ -801,26 +855,26 @@ static LogicalResult setRootConfigForPackPeelPipeline(
   // There is no corresponding unpack for the specified pack operation
   // 0 is used when unpack is empty
   SmallVector<bool> unpackEmpty = {false, false};
-  SmallVector<int64_t> innerPermA = setInnerPermA(isMatmulTransposeA(linalgOp));
-  SmallVector<int64_t> innerPermB = setInnerPermB(isMatmulTransposeB(linalgOp));
+  // The packed loops are the innermost M, N and K loop. Any other loop (batch,
+  // or the outer loops of an M or N that spans several, as in a projection
+  // whose result is split into heads) stays unpacked and is tiled to 1 below.
+  // The permutations follow from the operands' indexing maps; for the 2D and
+  // batch matmul cases they are the ones setInner/OuterPermA/B used to give.
+  unsigned mLoop = mDims.back(), nLoop = nDims.back(), kLoop = kDims.back();
+  SmallVector<AffineMap> maps = linalgOp.getIndexingMapsArray();
+  SmallVector<int64_t> innerPermA = getPackInnerPerm(maps[0], {mLoop, kLoop});
+  SmallVector<int64_t> innerPermB = getPackInnerPerm(maps[1], {nLoop, kLoop});
   SmallVector<SmallVector<int64_t>> innerPerm = {innerPermA, innerPermB};
-  bool isBatchMatmul = isBatchMatmulLike(linalgOp);
-  SmallVector<int64_t> outerPermA =
-      setOuterPermA(isMatmulTransposeA(linalgOp), isBatchMatmul);
-  SmallVector<int64_t> outerPermB =
-      setOuterPermB(isMatmulTransposeB(linalgOp), isBatchMatmul);
-  SmallVector<SmallVector<int64_t>> outerPerm = {outerPermA, outerPermB};
+  SmallVector<SmallVector<int64_t>> outerPerm = {
+      getPackOuterPerm(maps[0], {mLoop, kLoop}),
+      getPackOuterPerm(maps[1], {nLoop, kLoop})};
   if (isObjectFifo) {
     // Add outer permutation for unpack. NOTE: This currently fails for some
     // tests in the AIR pipeline.
     transposePackIndices.push_back(2);
     unpackEmpty.push_back(true);
-    innerPerm.push_back({0, 1});
-    if (isBatchMatmul) {
-      outerPerm.push_back({0, 2, 1});
-    } else {
-      outerPerm.push_back({1, 0});
-    }
+    innerPerm.push_back(getPackInnerPerm(maps[2], {mLoop, nLoop}));
+    outerPerm.push_back(getPackOuterPerm(maps[2], {nLoop, mLoop}));
   }
 
   auto packingConfigLevel0Attr = getPackingConfigPackingLevelAttr(
@@ -828,11 +882,18 @@ static LogicalResult setRootConfigForPackPeelPipeline(
       outerPerm);
 
   // Pack level => 2.
-  // The number of loops have increased by 3 due to the first level pack.
+  // The first level pack appended one loop per packed loop, in loop order,
+  // after the original `numLoops`: that is where the second level packs.
   SmallVector<int64_t> packedSizesL1(numLoops + 3, 0);
-  packedSizesL1[mDims.back() + 3] = packPeelTiling.m1Pack;
-  packedSizesL1[nDims.back() + 3] = packPeelTiling.n1Pack;
-  packedSizesL1[kDims.back() + 3] = packPeelTiling.k1Pack;
+  SmallVector<unsigned> packedInLoopOrder = {mLoop, nLoop, kLoop};
+  llvm::sort(packedInLoopOrder);
+  auto innerLoopOf = [&](unsigned loop) {
+    return numLoops + (llvm::find(packedInLoopOrder, loop) -
+                       packedInLoopOrder.begin());
+  };
+  packedSizesL1[innerLoopOf(mLoop)] = packPeelTiling.m1Pack;
+  packedSizesL1[innerLoopOf(nLoop)] = packPeelTiling.n1Pack;
+  packedSizesL1[innerLoopOf(kLoop)] = packPeelTiling.k1Pack;
 
   // Transpose A matrix from [M K m k m0 k0] to [M K k m m0 k0]
   // Transpose C matrix from [M N m n m0 n0] to [M N n m m0 n0]
@@ -842,11 +903,14 @@ static LogicalResult setRootConfigForPackPeelPipeline(
   transposePackIndices = {0, 1, 2};
   // Only the third pack operation has a corresponding unpack operation
   unpackEmpty = {false, false, true};
-  innerPerm = {innerPermA, innerPermB, {0, 1}};
-  if (isBatchMatmul) {
-    outerPerm = {{0, 1, 2, 4, 3}, {0, 1, 2, 4, 3}, {0, 1, 2, 4, 3}};
-  } else {
-    outerPerm = {{0, 1, 3, 2}, {0, 1, 3, 2}, {0, 1, 3, 2}};
+  innerPerm = {innerPermA, innerPermB, getPackInnerPerm(maps[2], {mLoop, nLoop})};
+  // Every operand now carries its two first-level tiles last; swap them.
+  outerPerm.clear();
+  for (AffineMap map : maps) {
+    SmallVector<int64_t> perm =
+        llvm::to_vector(llvm::seq<int64_t>(0, map.getNumResults() + 2));
+    std::swap(perm[perm.size() - 2], perm[perm.size() - 1]);
+    outerPerm.push_back(perm);
   }
   auto packingConfigLevel1Attr = getPackingConfigPackingLevelAttr(
       context, packedSizesL1, transposePackIndices, unpackEmpty, innerPerm,
@@ -862,20 +926,25 @@ static LogicalResult setRootConfigForPackPeelPipeline(
   // ------------------------------------------------------
   // -------------- Set lowering config -------------------
   // ------------------------------------------------------
+  // Batch loops are tiled to 1 per workgroup, and so are the outer loops of a
+  // multi-loop M or N when they are not blocks of it.
+  unsigned mTiled = outerLoopsTiledToOne ? mLoop : mDims.front();
+  unsigned nTiled = outerLoopsTiledToOne ? nLoop : nDims.front();
   SmallVector<int64_t> tileSizeLevel0(numLoops, 0);
-  if (isBatchMatmul) {
-    assert(!batchDims.empty() && "expected batch dims not empty");
-    tileSizeLevel0[batchDims[0]] = 1;
+  for (unsigned loop : batchDims) tileSizeLevel0[loop] = 1;
+  if (outerLoopsTiledToOne) {
+    for (unsigned loop : llvm::concat<unsigned>(mDims, nDims))
+      tileSizeLevel0[loop] = 1;
   }
-  tileSizeLevel0[mDims[0]] = packPeelTiling.M0;
-  tileSizeLevel0[nDims[0]] = packPeelTiling.N0;
+  tileSizeLevel0[mTiled] = packPeelTiling.M0;
+  tileSizeLevel0[nTiled] = packPeelTiling.N0;
 
   SmallVector<int64_t> tileSizeLevel1(numLoops, 0);
-  tileSizeLevel1[kDims[0]] = 1;
+  tileSizeLevel1[kDims.front()] = 1;
 
   SmallVector<int64_t> tileSizeLevel2(numLoops, 0);
-  tileSizeLevel2[mDims[0]] = 1;
-  tileSizeLevel2[nDims[0]] = 1;
+  tileSizeLevel2[mTiled] = 1;
+  tileSizeLevel2[nTiled] = 1;
 
   TileSizesListType tileSizes = {tileSizeLevel0, tileSizeLevel1,
                                  tileSizeLevel2};
@@ -1147,6 +1216,26 @@ static LogicalResult setRootConfigForElementwiseCopyPipeline(
 // Root Configurations
 //===----------------------------------------------------------------------===//
 
+/// Whether a generic op is a contraction the pack-peel configuration can tile:
+/// a multiply-accumulate body, projected-permutation indexing maps, and at
+/// least one M, N and exactly one K loop. M and N may each span several loops
+/// (e.g. a projection whose result is split into heads and stored per head, so
+/// dispatch formation could not collapse them); only the innermost of each is
+/// packed, the others are tiled to 1.
+static bool isPackPeelContraction(linalg::GenericOp genericOp) {
+  auto linalgOp = cast<linalg::LinalgOp>(genericOp.getOperation());
+  if (linalgOp.getNumDpsInputs() != 2 || linalgOp.getNumDpsInits() != 1)
+    return false;
+  if (!linalg::isaContractionOpInterface(linalgOp)) return false;
+  if (!llvm::all_of(linalgOp.getIndexingMapsArray(),
+                    [](AffineMap map) { return map.isProjectedPermutation(); }))
+    return false;
+  FailureOr<linalg::ContractionDimensions> dims =
+      linalg::inferContractionDims(linalgOp);
+  return succeeded(dims) && !dims->m.empty() && !dims->n.empty() &&
+         dims->k.size() == 1;
+}
+
 /// Sets the lowering configuration for dispatch region with root op that
 /// is a generic op.
 static LogicalResult setRootConfigForPoolPipeline(
@@ -1178,8 +1267,18 @@ static LogicalResult setRootConfig(mlir::FunctionOpInterface entryPointFn,
                                         poolColumnsPolicy);
   }
 
-  if (isMatmul(genericOp) || isMatmulTransposeA(genericOp) ||
-      isMatmulTransposeB(genericOp)) {
+  bool innermostLoopsAreMatmul = isMatmul(genericOp) ||
+                                 isMatmulTransposeA(genericOp) ||
+                                 isMatmulTransposeB(genericOp);
+  if (!innermostLoopsAreMatmul &&
+      passPipeline == TilePassPipeline::PackPeelPipeline &&
+      isPackPeelContraction(genericOp)) {
+    return setRootConfigForPackPeelPipeline(
+        entryPointFn, genericOp, useLowerToAIEPipeline, targetDevice, numRows,
+        numCols, stackSize, enableAMDAIEUkernels,
+        /*outerLoopsTiledToOne=*/true);
+  }
+  if (innermostLoopsAreMatmul) {
     // M == 1 shapes leave the pack-peel variants here; see `isGemvLike`.
     if (takesGemvPipeline(genericOp, passPipeline)) {
       return setRootConfigForGemvPipeline(entryPointFn, genericOp,

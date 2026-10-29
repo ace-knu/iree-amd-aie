@@ -15,6 +15,7 @@ iree_lit_test_suite(
     "expand_float_min_max.mlir"
     "expand_round_even.mlir"
     "approximate_math_functions.mlir"
+    "lowering_strategy_multi_loop_n.mlir"
     "fold_bias_into_reduction.mlir"
     "acquire_release_to_use_lock.mlir"
     "assign_bd_ids.mlir"
