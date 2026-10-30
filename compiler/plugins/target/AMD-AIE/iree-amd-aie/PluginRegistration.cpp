@@ -106,6 +106,10 @@ struct AMDAIESession
       // bias of a contraction into K so its dispatch reads two tensors.
       if (options.rootPlacementFoldBias)
         passManager.addPass(AMDAIE::createAMDAIEFoldBiasIntoReductionPass());
+      // What is still read on top of the operands (e.g. a residual) must fit
+      // the core tile's input channels; the op that does not stays out of
+      // the NPU dispatch.
+      passManager.addPass(AMDAIE::createAMDAIELimitFusedInputsPass());
     }
   }
 

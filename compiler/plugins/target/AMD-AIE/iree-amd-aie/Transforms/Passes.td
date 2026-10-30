@@ -161,6 +161,13 @@ def AMDAIEFoldBiasIntoReduction :
       "mlir::iree_compiler::AMDAIE::createAMDAIEFoldBiasIntoReductionPass()";
 }
 
+def AMDAIELimitFusedInputs :
+    Pass<"iree-amdaie-limit-fused-inputs", "ModuleOp"> {
+  let summary = "Do not fuse into an NPU contraction's dispatch the elementwise op that would take its streamed tensor inputs past the core tile's input DMA channels; runs after AMDAIEFoldBiasIntoReduction.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIELimitFusedInputsPass()";
+}
+
 def AMDAIEResolveBufferOwner :
     Pass<"iree-amdaie-resolve-buffer-owner", "ModuleOp"> {
   let summary = "Resolve #hal.device.optimal allocation affinities to a single owner using stream.topology (all other candidates must have transparent access to the owner).";

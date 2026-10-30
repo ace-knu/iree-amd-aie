@@ -17,6 +17,7 @@ iree_lit_test_suite(
     "approximate_math_functions.mlir"
     "lowering_strategy_multi_loop_n.mlir"
     "fold_bias_into_reduction.mlir"
+    "limit_fused_inputs.mlir"
     "acquire_release_to_use_lock.mlir"
     "assign_bd_ids.mlir"
     "assign_buffer_address.mlir"

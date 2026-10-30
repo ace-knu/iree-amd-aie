@@ -109,6 +109,10 @@ std::unique_ptr<Pass> createAMDAIEApproximateMathFunctionsPass();
 
 std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass();
 
+/// Keep the tensor inputs of an NPU contraction dispatch within the core
+/// tile's input DMA channels by not fusing the epilogue op that exceeds them.
+std::unique_ptr<Pass> createAMDAIELimitFusedInputsPass();
+
 /// Create a pass that, before dispatch region formation, tags root-like ops
 /// with their kind and (for the selected kinds) the NPU affinity.
 std::unique_ptr<Pass> createAMDAIEAnnotateRootDevicesPass(

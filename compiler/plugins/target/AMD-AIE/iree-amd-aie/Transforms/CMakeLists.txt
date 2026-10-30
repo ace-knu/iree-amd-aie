@@ -51,6 +51,7 @@ iree_cc_library(
     "AMDAIEExpandRoundEven.cpp"
     "AMDAIEApproximateMathFunctions.cpp"
     "AMDAIEFoldBiasIntoReduction.cpp"
+    "AMDAIELimitFusedInputs.cpp"
     "AMDAIEAssignBDIDs.cpp"
     "AMDAIEAssignBufferAddress.cpp"
     "AMDAIEAssignChannels.cpp"
