@@ -17,6 +17,9 @@
 //   amdaie.root = "contraction" | "softmax" | "reduction" | "other"
 // and, when its kind is one of the `kinds` option, also
 //   dispatch_creation.root_device = #hal.device.affinity<@<first amd-aie dev>>
+// A contraction is placed only if its element types have an AIE matmul
+// instruction on the device (e.g. i8 x i8 -> i32, bf16 x bf16 -> f32); one
+// without (e.g. f32) stays on the host, as the NPU would run it as scalar code.
 // Everything else (elementwise, reshapes, ...) is not placed here: it follows
 // whatever fusion group it ends up in, and whatever is left on its own goes to
 // the host. FormDispatchRegions only fuses an op into an NPU root's group if
@@ -31,6 +34,8 @@
 
 #include "iree-amd-aie/Transforms/Passes.h"
 #include "iree-amd-aie/Transforms/Utils/AMDAIEDevicePlacementUtils.h"
+#include "iree-amd-aie/Transforms/Utils/AMDAIEUtils.h"
+#include "iree-amd-aie/aie_runtime/iree_aie_runtime.h"
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
 #include "iree/compiler/Dialect/HAL/IR/HALTypes.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtOps.h"
@@ -58,6 +63,17 @@ static bool hasMultiplyAccumulateBody(linalg::LinalgOp linalgOp) {
         return isa<arith::MulFOp, arith::MulIOp>(mul) &&
                isa<arith::AddFOp, arith::AddIOp>(add);
       });
+}
+
+/// True if the contraction's element types (LHS, RHS, accumulator) have an AIE
+/// matmul instruction on `deviceModel`.
+static bool hasMatmulInstruction(linalg::LinalgOp op,
+                                 const AMDAIEDeviceModel &deviceModel) {
+  if (op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1) return false;
+  return succeeded(deviceModel.getAIEMatmulInstructionSize(
+      getElementTypeOrSelf(op.getDpsInputOperand(0)->get().getType()),
+      getElementTypeOrSelf(op.getDpsInputOperand(1)->get().getType()),
+      getElementTypeOrSelf(op.getDpsInitOperand(0)->get().getType())));
 }
 
 /// Root kind of `op`, or empty if dispatch region formation would not make it
@@ -116,11 +132,18 @@ void AMDAIEAnnotateRootDevicesPass::runOnOperation() {
   // The NPU: the first amd-aie device global. Without one there is nothing to
   // place on, and the kinds are still recorded for diagnostics.
   IREE::HAL::DeviceAffinityAttr npu;
+  std::optional<AMDAIEDeviceModel> deviceModel;
   for (auto global : moduleOp.getOps<IREE::Util::GlobalOpInterface>()) {
     if (getDeviceBackend(global) == "amd-aie") {
       npu = IREE::HAL::DeviceAffinityAttr::get(
           ctx, FlatSymbolRefAttr::get(ctx, global.getGlobalName()),
           /*queue_mask=*/-1ll);
+      if (auto target = dyn_cast_or_null<IREE::HAL::DeviceTargetAttr>(
+              global.getGlobalInitialValue()))
+        for (IREE::HAL::ExecutableTargetAttr exe :
+             target.getExecutableTargets())
+          if (std::optional<AMDAIEDevice> device = getConfigAMDAIEDevice(exe))
+            deviceModel.emplace(getDeviceModel(*device));
       break;
     }
   }
@@ -147,8 +170,12 @@ void AMDAIEAnnotateRootDevicesPass::runOnOperation() {
       return;
     }
     op->setAttr("amdaie.root", StringAttr::get(ctx, kind));
-    if (npu && placedKinds.contains(kind))
-      op->setAttr("dispatch_creation.root_device", npu);
+    if (!npu || !placedKinds.contains(kind)) return;
+    if (kind == "contraction" &&
+        (!deviceModel ||
+         !hasMatmulInstruction(cast<linalg::LinalgOp>(op), *deviceModel)))
+      return;
+    op->setAttr("dispatch_creation.root_device", npu);
   });
 }
 

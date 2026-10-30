@@ -51,3 +51,29 @@ module {
     util.return %mm, %sm, %red, %ew : tensor<1x32x768xi32>, tensor<12x32x32xf32>, tensor<32xf32>, tensor<32x768xf32>
   }
 }
+
+// -----
+
+// A contraction without an AIE matmul instruction for its element types
+// (f32 x f32 -> f32) is a root but stays on the host; i8 x i8 -> i32 and
+// bf16 x bf16 -> f32 go to the NPU.
+module {
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  // CHECK-LABEL: util.func public @by_element_type
+  util.func public @by_element_type(%a: tensor<32x64xf32>, %b: tensor<64x32xf32>, %c: tensor<32x64xbf16>, %d: tensor<64x32xbf16>, %e: tensor<32x64xi8>, %f: tensor<64x32xi8>) -> (tensor<32x32xf32>, tensor<32x32xf32>, tensor<32x32xi32>) {
+    %f0 = arith.constant 0.0 : f32
+    %i0 = arith.constant 0 : i32
+    %ef = tensor.empty() : tensor<32x32xf32>
+    %ff = linalg.fill ins(%f0 : f32) outs(%ef : tensor<32x32xf32>) -> tensor<32x32xf32>
+    %ei = tensor.empty() : tensor<32x32xi32>
+    %fi = linalg.fill ins(%i0 : i32) outs(%ei : tensor<32x32xi32>) -> tensor<32x32xi32>
+    // CHECK: linalg.matmul {amdaie.root = "contraction"} ins({{.*}} : tensor<32x64xf32>, tensor<64x32xf32>)
+    %m0 = linalg.matmul ins(%a, %b : tensor<32x64xf32>, tensor<64x32xf32>) outs(%ff : tensor<32x32xf32>) -> tensor<32x32xf32>
+    // CHECK: linalg.matmul {amdaie.root = "contraction", dispatch_creation.root_device = #hal.device.affinity<@npu>} ins({{.*}} : tensor<32x64xbf16>, tensor<64x32xbf16>)
+    %m1 = linalg.matmul ins(%c, %d : tensor<32x64xbf16>, tensor<64x32xbf16>) outs(%ff : tensor<32x32xf32>) -> tensor<32x32xf32>
+    // CHECK: linalg.matmul {amdaie.root = "contraction", dispatch_creation.root_device = #hal.device.affinity<@npu>} ins({{.*}} : tensor<32x64xi8>, tensor<64x32xi8>)
+    %m2 = linalg.matmul ins(%e, %f : tensor<32x64xi8>, tensor<64x32xi8>) outs(%fi : tensor<32x32xi32>) -> tensor<32x32xi32>
+    util.return %m0, %m1, %m2 : tensor<32x32xf32>, tensor<32x32xf32>, tensor<32x32xi32>
+  }
+}
