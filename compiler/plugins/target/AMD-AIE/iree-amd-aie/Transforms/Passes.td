@@ -131,6 +131,13 @@ def AMDAIEExpandFloatMinMax :
       "mlir::iree_compiler::AMDAIE::createAMDAIEExpandFloatMinMaxPass()";
 }
 
+def AMDAIEIntegerRequantization :
+    Pass<"iree-amdaie-integer-requantization", "ModuleOp"> {
+  let summary = "Rewrite constant-scale float requantization tails (int -> scale -> roundeven -> clamp -> int) as integer multiply, shift and clamp.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEIntegerRequantizationPass()";
+}
+
 def AMDAIEExpandRoundEven :
     Pass<"iree-amdaie-expand-round-even", "ModuleOp"> {
   let summary = "Expand math.roundeven into exact integer operations on the float bits (Peano has no lowering for the LLVM float rounding intrinsics nor for llvm.copysign).";

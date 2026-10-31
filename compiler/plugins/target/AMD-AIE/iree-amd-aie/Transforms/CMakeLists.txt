@@ -49,6 +49,7 @@ iree_cc_library(
     "AMDAIEAnnotateRootDevices.cpp"
     "AMDAIEExpandFloatMinMax.cpp"
     "AMDAIEExpandRoundEven.cpp"
+    "AMDAIEIntegerRequantization.cpp"
     "AMDAIEApproximateMathFunctions.cpp"
     "AMDAIEFoldBiasIntoReduction.cpp"
     "AMDAIELimitFusedInputs.cpp"

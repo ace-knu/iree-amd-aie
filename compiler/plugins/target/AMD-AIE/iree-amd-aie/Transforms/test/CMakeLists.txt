@@ -14,6 +14,7 @@ iree_lit_test_suite(
     "annotate_root_devices.mlir"
     "expand_float_min_max.mlir"
     "expand_round_even.mlir"
+    "integer_requantization.mlir"
     "approximate_math_functions.mlir"
     "lowering_strategy_multi_loop_n.mlir"
     "fold_bias_into_reduction.mlir"

@@ -1189,6 +1189,10 @@ void addMLIRAIELoweringPasses(OpPassManager &pm,
   pm.addPass(createConvertVectorToLLVMPass());
   pm.addPass(memref::createExpandStridedMetadataPass());
   pm.addPass(createLowerAffinePass());
+  // A requantization tail with constant scales becomes integer multiply,
+  // shift and clamp: the core has no scalar float arithmetic (each op is a
+  // soft-float call).
+  pm.addPass(createAMDAIEIntegerRequantizationPass());
   // Peano cannot select llvm.roundeven (nor the other float rounding
   // intrinsics or copysign); round on the integer bits instead.
   pm.addPass(createAMDAIEExpandRoundEvenPass());
