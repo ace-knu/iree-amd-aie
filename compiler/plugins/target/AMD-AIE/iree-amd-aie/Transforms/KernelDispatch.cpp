@@ -597,6 +597,13 @@ int64_t getGemvMatvecKTile(int64_t k) {
   return k % kGemvKTile == 0 ? kGemvKTile : kMatvecUKernelK;
 }
 
+bool hasConvUKernel(AMDAIEDevice device, DictionaryAttr config, Type inElemType,
+                    Type filterElemType, Type outElemType) {
+  return isAie2P(device) && hasUkernel(config, "conv") &&
+         hasUKernelTemplate(device, "conv",
+                            {inElemType, filterElemType, outElemType});
+}
+
 int64_t getGemvMatvecKPadMultiple(int64_t k) {
   return k >= kGemvKTile ? kGemvKTile : kMatvecUKernelK;
 }
@@ -744,7 +751,7 @@ static LogicalResult setRootConfigForGemvPipeline(
 static LogicalResult setRootConfigForConvPipeline(
     mlir::FunctionOpInterface entryPointFn, linalg::LinalgOp linalgOp,
     const ConvDims &dims, AMDAIEDeviceModel deviceModel, uint32_t numRows,
-    uint32_t numCols, uint32_t stackSize) {
+    uint32_t numCols, uint32_t stackSize, std::string enableAMDAIEUkernels) {
   SmallVector<int64_t> bounds = linalgOp.getStaticLoopRanges();
   if (llvm::any_of(bounds, ShapedType::isDynamic))
     return linalgOp.emitOpError("native conv needs static loop bounds");
@@ -818,14 +825,40 @@ static LogicalResult setRootConfigForConvPipeline(
   if (auto epilogue = dyn_cast<linalg::GenericOp>(user))
     bytesEpilogue = bytesOf(epilogue.getDpsInitOperand(0)->get());
   int64_t l1Limit = deviceModel.getCoreTileLocalMemorySize() - stackSize;
+  // With the conv ukernel the core tile is whole ukernel micro-tiles, which
+  // only an FHWC filter gives it (`AMDAIELowerToUKernels`). The Flow phase
+  // padded the dispatch for it (`AMDAIEChunkConvDispatches`).
+  MLIRContext *context = entryPointFn.getContext();
+  DictionaryAttr ukernelConfig = DictionaryAttr::get(
+      context,
+      {NamedAttribute(StringAttr::get(context, "ukernels"),
+                      StringAttr::get(context, enableAMDAIEUkernels))});
+  Type inElemType = getElementTypeOrSelf(linalgOp.getDpsInputOperand(0)->get());
+  Type filterElemType =
+      getElementTypeOrSelf(linalgOp.getDpsInputOperand(1)->get());
+  Type outElemType = getElementTypeOrSelf(linalgOp.getDpsInitOperand(0)->get());
+  bool convUKernel =
+      dims.filterOcFirst && hasConvUKernel(deviceModel.device, ukernelConfig,
+                                           inElemType, filterElemType,
+                                           outElemType);
   FailureOr<ConvTiling> tiling = chooseConvTiling(
       bounds, dims, bytesOf(linalgOp.getDpsInputOperand(0)->get()),
       bytesOf(linalgOp.getDpsInputOperand(1)->get()),
       bytesOf(linalgOp.getDpsInitOperand(0)->get()), numRows, numCols,
-      l1Limit, bytesEpilogue);
+      l1Limit, bytesEpilogue, convUKernel);
   if (failed(tiling)) {
     return linalgOp.emitOpError("no native conv tiling fits in ")
            << l1Limit << " bytes of core memory";
+  }
+  // Not silent: a conv the Flow phase could not pad for the ukernel (see
+  // `AMDAIEChunkConvDispatches`) runs scalar loops, tens of times slower.
+  if (convUKernel &&
+      !isConvUKernelTile(tiling->owTile, tiling->ocTile, tiling->icTile)) {
+    linalgOp.emitWarning("native conv runs without the conv ukernel: no core ")
+        << "tile of whole micro-tiles (ow % " << kConvUKernelOW << ", oc % "
+        << kConvUKernelOC << ", ic % " << kConvUKernelIC << ") fits; picked ow "
+        << tiling->owTile << ", oc " << tiling->ocTile << ", ic "
+        << tiling->icTile;
   }
 
   unsigned numLoops = linalgOp.getNumLoops();
@@ -844,7 +877,6 @@ static LogicalResult setRootConfigForConvPipeline(
   channelTiles[dims.ic] = tiling->icTile;
   coreTiles[dims.oc] = tiling->ocTile;
 
-  MLIRContext *context = entryPointFn.getContext();
   auto pipelineConfig = DictionaryAttr::get(
       context, {NamedAttribute(StringAttr::get(context, kTilePipelineOverrideName),
                                StringAttr::get(context, kConvPipelineName))});
@@ -1315,7 +1347,8 @@ static LogicalResult setRootConfig(mlir::FunctionOpInterface entryPointFn,
       succeeded(conv)) {
     return setRootConfigForConvPipeline(entryPointFn, genericOp, *conv,
                                         getDeviceModel(targetDevice), numRows,
-                                        numCols, stackSize);
+                                        numCols, stackSize,
+                                        enableAMDAIEUkernels);
   }
 
   if (isMatmul(genericOp) || isMatmulTransposeA(genericOp) ||

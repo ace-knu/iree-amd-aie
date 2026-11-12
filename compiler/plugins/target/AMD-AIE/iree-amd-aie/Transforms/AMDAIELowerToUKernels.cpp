@@ -11,6 +11,9 @@
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/UKernelOps.h"
 #include "iree/compiler/Codegen/Utils/Utils.h"
 #include "llvm/Support/Path.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -236,6 +239,166 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchMatvecDAGForUKernel(
   auto genericMicroKernelOp = rewriter.create<IREE::Codegen::UKernelGenericOp>(
       loc, outType, fn.name, ValueRange{lhs, rhs}, out, ValueRange{},
       /*fn_def_attrs=*/rewriter.getDictionaryAttr(fn.defAttrs),
+      /*strided_outer_dims=*/0);
+
+  return cast<IREE::Codegen::UKernelOpInterface>(
+      genericMicroKernelOp.getOperation());
+}
+
+/// Marks the packed local allocation `packForConvUKernel` creates next to an
+/// allocation, so the other copies into that allocation reuse it, and the
+/// allocation it replaces. Both are removed at the end of the pass, the
+/// replaced allocation with them once only its deallocs use it.
+static constexpr char kConvUKernelPackedAttr[] = "amdaie.conv_ukernel_packed";
+static constexpr char kConvUKernelUnpackedAttr[] =
+    "amdaie.conv_ukernel_unpacked";
+
+/// Returns conv ukernel operand `v` (a core tile's input or FHWC filter) in
+/// the layout the ukernel reads (conv.cc): its channel dim `chanDim` cut into
+/// groups of kConvUKernelIC channels, innermost, and the outer dims ordered by
+/// `outerPerm` (a `linalg.pack`). In the pipeline's form `v` is the copy of a
+/// shared-memory slice into a local buffer: the copy then becomes the pack,
+/// into a local buffer of the packed shape, so the L2 -> L1 DMA does the
+/// relayout as it moves the tile. The copies into one local allocation (one
+/// per peeled channel iteration) share one packed allocation, created next to
+/// it with matching deallocs; the old one is erased once unused. Any other
+/// value gets a pack of its own, which the core runs.
+static Value packForConvUKernel(RewriterBase &rewriter, Location loc, Value v,
+                                int64_t chanDim, ArrayRef<int64_t> outerPerm) {
+  auto type = cast<RankedTensorType>(v.getType());
+  RankedTensorType packedType = linalg::PackOp::inferPackedTensorType(
+      type, {kConvUKernelIC}, {chanDim}, outerPerm);
+  SmallVector<OpFoldResult> tiles = {rewriter.getIndexAttr(kConvUKernelIC)};
+
+  auto copy = v.getDefiningOp<linalg::CopyOp>();
+  auto toTensor =
+      copy && copy->hasOneUse()
+          ? copy.getOutputs()[0].getDefiningOp<bufferization::ToTensorOp>()
+          : nullptr;
+  auto alloc =
+      toTensor ? toTensor.getBuffer().getDefiningOp<memref::AllocOp>() : nullptr;
+  if (!alloc) {
+    Value dest = linalg::PackOp::createDestinationTensor(
+        rewriter, loc, v, tiles, {chanDim}, outerPerm);
+    return linalg::PackOp::create(rewriter, loc, v, dest,
+                                  ArrayRef<int64_t>{chanDim}, tiles,
+                                  std::nullopt, outerPerm)
+        .getResult();
+  }
+
+  MemRefType allocType = alloc.getType();
+  auto packedAllocType =
+      MemRefType::get(packedType.getShape(), allocType.getElementType(),
+                      MemRefLayoutAttrInterface{}, allocType.getMemorySpace());
+  auto packedAlloc = dyn_cast_or_null<memref::AllocOp>(alloc->getNextNode());
+  if (!packedAlloc || packedAlloc.getType() != packedAllocType ||
+      !packedAlloc->hasAttr(kConvUKernelPackedAttr)) {
+    OpBuilder::InsertionGuard g(rewriter);
+    rewriter.setInsertionPointAfter(alloc);
+    packedAlloc =
+        memref::AllocOp::create(rewriter, alloc.getLoc(), packedAllocType);
+    packedAlloc->setAttr(kConvUKernelPackedAttr, rewriter.getUnitAttr());
+    alloc->setAttr(kConvUKernelUnpackedAttr, rewriter.getUnitAttr());
+    for (Operation *user : alloc->getUsers()) {
+      auto dealloc = dyn_cast<memref::DeallocOp>(user);
+      if (!dealloc) continue;
+      rewriter.setInsertionPointAfter(dealloc);
+      memref::DeallocOp::create(rewriter, dealloc.getLoc(), packedAlloc);
+    }
+  }
+  OpBuilder::InsertionGuard g(rewriter);
+  rewriter.setInsertionPoint(copy);
+  Value dest = bufferization::ToTensorOp::create(
+      rewriter, toTensor.getLoc(), packedType, packedAlloc, /*restrict=*/true,
+      /*writable=*/true);
+  return linalg::PackOp::create(rewriter, copy.getLoc(), copy.getInputs()[0],
+                                dest, ArrayRef<int64_t>{chanDim}, tiles,
+                                std::nullopt, outerPerm)
+      .getResult();
+}
+
+/// Matches the native conv pipeline's core tile, a conv generic
+/// (`getConvDims`) on local buffers `in [1][IH][IW][IC]`, `filter [OC][KH][KW]
+/// [IC]` (FHWC) and `acc [1][OH][OW][OC]` (the unit chunk dim optional), and
+/// converts it into a call to the conv ukernel, which adds the conv to the
+/// accumulator. The ukernel reads the input as `[1][IC/8][IH][IW][8]` and the
+/// filter as `[KH][KW][IC/8][OC][8]` (`packForConvUKernel`), so each mmul
+/// operand tile is one contiguous load; the accumulator keeps its layout.
+/// Shapes the ukernel cannot take (`isConvUKernelTile`) keep the scalar
+/// loops.
+static FailureOr<IREE::Codegen::UKernelOpInterface> matchConvDAGForUKernel(
+    RewriterBase &rewriter, Operation *op, const std::string &ukernelName,
+    const std::string &ukernelObjectName) {
+  auto linalgOp = dyn_cast<linalg::LinalgOp>(op);
+  if (!linalgOp) return rewriter.notifyMatchFailure(op, "is not a linalg op");
+  FailureOr<ConvDims> dims = getConvDims(linalgOp);
+  if (failed(dims)) return rewriter.notifyMatchFailure(op, "is not a conv");
+  if (!dims->filterOcFirst)
+    return rewriter.notifyMatchFailure(op, "filter is not FHWC");
+
+  Value in = linalgOp.getDpsInputOperand(0)->get();
+  Value filter = linalgOp.getDpsInputOperand(1)->get();
+  Value out = linalgOp.getDpsInitOperand(0)->get();
+  auto inType = cast<ShapedType>(in.getType());
+  auto filterType = cast<ShapedType>(filter.getType());
+  auto outType = cast<ShapedType>(out.getType());
+  if (!inType.hasStaticShape() || !filterType.hasStaticShape() ||
+      !outType.hasStaticShape()) {
+    return rewriter.notifyMatchFailure(op, "operands are not static");
+  }
+  // The spatial dims come after the optional chunk dim, which must be unit.
+  unsigned first = dims->n ? 1 : 0;
+  if (dims->n && (inType.getDimSize(0) != 1 || outType.getDimSize(0) != 1))
+    return rewriter.notifyMatchFailure(op, "tile has more than one chunk");
+  int64_t IH = inType.getDimSize(first), IW = inType.getDimSize(first + 1);
+  int64_t IC = inType.getDimSize(first + 2);
+  int64_t OC = filterType.getDimSize(0), KH = filterType.getDimSize(1);
+  int64_t KW = filterType.getDimSize(2);
+  int64_t OH = outType.getDimSize(first), OW = outType.getDimSize(first + 1);
+  if (filterType.getDimSize(3) != IC || outType.getDimSize(first + 2) != OC ||
+      IH != OH + KH - 1 || IW < OW + KW - 1) {
+    return rewriter.notifyMatchFailure(op, "operand shapes do not agree");
+  }
+  if (!isConvUKernelTile(OW, OC, IC)) {
+    return rewriter.notifyMatchFailure(
+        op, "tile is not whole ukernel micro-tiles");
+  }
+
+  Type inElemType = inType.getElementType();
+  Type filterElemType = filterType.getElementType();
+  Type outElemType = outType.getElementType();
+  std::optional<AMDAIEDevice> device =
+      getConfigAMDAIEDevice(IREE::HAL::ExecutableTargetAttr::lookup(op));
+  if (!device || !isAie2P(*device) ||
+      !hasUKernelTemplate(*device, ukernelName,
+                          {inElemType, filterElemType, outElemType})) {
+    return rewriter.notifyMatchFailure(
+        op, "no ukernel template for the element types");
+  }
+
+  auto str = [](int64_t v) { return std::to_string(v); };
+  std::string elemTypeAndSize =
+      typeToString(inElemType) + "_" + typeToString(filterElemType) + "_" +
+      typeToString(outElemType) + "_" + str(OH) + "x" + str(OW) + "x" +
+      str(OC) + "x" + str(IC) + "_w" + str(IW) + "_k" + str(KH) + "x" +
+      str(KW);
+  FnNameAndDefAttrs fn = getFnNameAndDefAttrs(
+      rewriter, ukernelName, elemTypeAndSize, ukernelObjectName,
+      {typeToString(inElemType), typeToString(filterElemType),
+       typeToString(outElemType), str(OH), str(OW), str(OC), str(IC), str(IW),
+       str(KH), str(KW)});
+
+  Location loc = linalgOp.getLoc();
+  // Input [(1,) IH, IW, IC] -> [(1,) IC/8, IH, IW, 8]; filter [OC, KH, KW, IC]
+  // -> [KH, KW, IC/8, OC, 8].
+  SmallVector<int64_t> inPerm =
+      dims->n ? SmallVector<int64_t>{0, 3, 1, 2} : SmallVector<int64_t>{2, 0, 1};
+  Value packedIn = packForConvUKernel(rewriter, loc, in, first + 2, inPerm);
+  Value packedFilter =
+      packForConvUKernel(rewriter, loc, filter, /*chanDim=*/3, {1, 2, 3, 0});
+  auto genericMicroKernelOp = rewriter.create<IREE::Codegen::UKernelGenericOp>(
+      loc, outType, fn.name, ValueRange{packedIn, packedFilter}, out,
+      ValueRange{}, /*fn_def_attrs=*/rewriter.getDictionaryAttr(fn.defAttrs),
       /*strided_outer_dims=*/0);
 
   return cast<IREE::Codegen::UKernelOpInterface>(
@@ -470,6 +633,7 @@ static constexpr char kMatvecUKernelName[] = "matvec";
 static constexpr char kFillUKernelName[] = "zero_fill";
 static constexpr char kTruncIUKernelName[] = "trunci";
 static constexpr char kSoftmaxUKernelName[] = "softmax";
+static constexpr char kConvUKernelName[] = "conv";
 
 void AMDAIELowerToUKernelsPass::runOnOperation() {
   MLIRContext *context = &getContext();
@@ -499,8 +663,26 @@ void AMDAIELowerToUKernelsPass::runOnOperation() {
       context, allTargets, matchTruncIDAGForUKernel, kTruncIUKernelName);
   patterns.insert<LowerToUKernelPattern<linalg::SoftmaxOp>>(
       context, allTargets, matchSoftmaxDAGForUKernel, kSoftmaxUKernelName);
+  patterns.insert<LowerToUKernelPattern<linalg::GenericOp>>(
+      context, allTargets, matchConvDAGForUKernel, kConvUKernelName);
   if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
     return signalPassFailure();
+  }
+
+  // The local allocations the conv ukernel's packs replaced
+  // (`packForConvUKernel`) are left with only their deallocs.
+  SmallVector<memref::AllocOp> deadAllocs;
+  getOperation()->walk([&](memref::AllocOp alloc) {
+    alloc->removeAttr(kConvUKernelPackedAttr);
+    if (!alloc->removeAttr(kConvUKernelUnpackedAttr)) return;
+    if (llvm::all_of(alloc->getUsers(),
+                     [](Operation *u) { return isa<memref::DeallocOp>(u); }))
+      deadAllocs.push_back(alloc);
+  });
+  for (memref::AllocOp alloc : deadAllocs) {
+    for (Operation *user : llvm::make_early_inc_range(alloc->getUsers()))
+      user->erase();
+    alloc->erase();
   }
 }
 

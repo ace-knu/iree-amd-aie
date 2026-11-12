@@ -108,7 +108,8 @@ int firstFreeHelperIndex(ModuleOp module) {
     StringRef name = sym.getName();
     for (StringRef prefix :
          {"pad_executable_", "crop_executable_", "concat_executable_",
-          "halo_executable_", "insert_executable_", "__padded_constant_",
+          "halo_executable_", "insert_executable_", "filter_executable_",
+          "__padded_constant_",
           "__bias_folded_weight_", "__conv_fhwc_weight_"}) {
       if (!name.consume_front(prefix)) continue;
       int idx;

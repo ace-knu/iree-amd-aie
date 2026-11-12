@@ -584,3 +584,142 @@ module {
 // CHECK-LABEL: func @fill_3d(
 //       CHECK:   linalg.fill
 //   CHECK-NOT:   iree_codegen.ukernel.generic
+
+// -----
+
+// The native conv pipeline's core tile, an FHWC conv generic, takes the conv
+// ukernel for bf16 when its output columns, output channels and input channels
+// are whole micro-tiles (8, 16, 8), with its input and filter packed into the
+// ukernel's layout (8-channel groups). A tile with 14 output columns, or an
+// f32 one (no template), keeps the generic.
+#executable_target_amdaie_xclbin_fb = #hal.executable.target<"amd-aie", "amdaie-xclbin-fb", {target_device = "npu4", ukernels = "all"}>
+#map_in = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1 + d4, d2 + d5, d6)>
+#map_f = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d3, d4, d5, d6)>
+#map_out = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1, d2, d3)>
+module {
+  func.func @conv_tile_bf16(%in: tensor<1x16x10x24xbf16>, %f: tensor<16x3x3x24xbf16>,
+      %acc: tensor<1x14x8x16xf32>) -> tensor<1x14x8x16xf32> attributes {hal.executable.target = #executable_target_amdaie_xclbin_fb} {
+    %0 = linalg.generic {indexing_maps = [#map_in, #map_f, #map_out], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]}
+        ins(%in, %f : tensor<1x16x10x24xbf16>, tensor<16x3x3x24xbf16>) outs(%acc : tensor<1x14x8x16xf32>) {
+    ^bb0(%a: bf16, %b: bf16, %c: f32):
+      %1 = arith.extf %a : bf16 to f32
+      %2 = arith.extf %b : bf16 to f32
+      %3 = arith.mulf %1, %2 : f32
+      %4 = arith.addf %c, %3 : f32
+      linalg.yield %4 : f32
+    } -> tensor<1x14x8x16xf32>
+    return %0 : tensor<1x14x8x16xf32>
+  }
+  func.func @conv_tile_ow_not_micro(%in: tensor<1x16x16x8xbf16>, %f: tensor<16x3x3x8xbf16>,
+      %acc: tensor<1x14x14x16xf32>) -> tensor<1x14x14x16xf32> attributes {hal.executable.target = #executable_target_amdaie_xclbin_fb} {
+    %0 = linalg.generic {indexing_maps = [#map_in, #map_f, #map_out], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]}
+        ins(%in, %f : tensor<1x16x16x8xbf16>, tensor<16x3x3x8xbf16>) outs(%acc : tensor<1x14x14x16xf32>) {
+    ^bb0(%a: bf16, %b: bf16, %c: f32):
+      %1 = arith.extf %a : bf16 to f32
+      %2 = arith.extf %b : bf16 to f32
+      %3 = arith.mulf %1, %2 : f32
+      %4 = arith.addf %c, %3 : f32
+      linalg.yield %4 : f32
+    } -> tensor<1x14x14x16xf32>
+    return %0 : tensor<1x14x14x16xf32>
+  }
+  func.func @conv_tile_f32(%in: tensor<1x16x10x8xf32>, %f: tensor<16x3x3x8xf32>,
+      %acc: tensor<1x14x8x16xf32>) -> tensor<1x14x8x16xf32> attributes {hal.executable.target = #executable_target_amdaie_xclbin_fb} {
+    %0 = linalg.generic {indexing_maps = [#map_in, #map_f, #map_out], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]}
+        ins(%in, %f : tensor<1x16x10x8xf32>, tensor<16x3x3x8xf32>) outs(%acc : tensor<1x14x8x16xf32>) {
+    ^bb0(%a: f32, %b: f32, %c: f32):
+      %3 = arith.mulf %a, %b : f32
+      %4 = arith.addf %c, %3 : f32
+      linalg.yield %4 : f32
+    } -> tensor<1x14x8x16xf32>
+    return %0 : tensor<1x14x8x16xf32>
+  }
+}
+// CHECK-LABEL: func @conv_tile_bf16(
+//  CHECK-SAME:     %[[IN:[a-zA-Z0-9]+]]: tensor<1x16x10x24xbf16>, %[[F:[a-zA-Z0-9]+]]: tensor<16x3x3x24xbf16>
+//       CHECK:   %[[PIN:.+]] = linalg.pack %[[IN]] outer_dims_perm = [0, 3, 1, 2] inner_dims_pos = [3] inner_tiles = [8]
+//  CHECK-SAME:     tensor<1x16x10x24xbf16> -> tensor<1x3x16x10x8xbf16>
+//       CHECK:   %[[PF:.+]] = linalg.pack %[[F]] outer_dims_perm = [1, 2, 3, 0] inner_dims_pos = [3] inner_tiles = [8]
+//  CHECK-SAME:     tensor<16x3x3x24xbf16> -> tensor<3x3x3x16x8xbf16>
+//       CHECK:   iree_codegen.ukernel.generic "conv_bf16_bf16_f32_14x8x16x24_w10_k3x3"
+//  CHECK-SAME:     ins(%[[PIN]], %[[PF]] : tensor<1x3x16x10x8xbf16>, tensor<3x3x3x16x8xbf16>)
+//  CHECK-SAME:     outs(%{{.+}} : tensor<1x14x8x16xf32>)
+//  CHECK-SAME:     link_with = "conv.o"
+//  CHECK-SAME:     ukernel_instance = ["conv_bf16_bf16_f32_14x8x16x24_w10_k3x3", "bf16", "bf16", "f32", "14", "8", "16", "24", "10", "3", "3"]
+//   CHECK-NOT:   linalg.generic
+// CHECK-LABEL: func @conv_tile_ow_not_micro(
+//       CHECK:   linalg.generic
+//   CHECK-NOT:   iree_codegen.ukernel.generic
+// CHECK-LABEL: func @conv_tile_f32(
+//       CHECK:   linalg.generic
+//   CHECK-NOT:   iree_codegen.ukernel.generic
+
+// -----
+
+// The pipeline's form: the core tile's input and filter are copies of shared
+// memory slices into local buffers, one copy per peeled channel iteration.
+// The copies become packs into packed local buffers (the L2 -> L1 DMA then
+// does the relayout); both iterations share one packed buffer per operand,
+// and the replaced buffers go away.
+#executable_target_amdaie_xclbin_fb = #hal.executable.target<"amd-aie", "amdaie-xclbin-fb", {target_device = "npu4", ukernels = "all"}>
+#map_in = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1 + d4, d2 + d5, d6)>
+#map_f = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d3, d4, d5, d6)>
+#map_out = affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1, d2, d3)>
+module {
+  func.func @conv_tile_local_copies(%in: tensor<1x16x10x32xbf16>, %f: tensor<16x3x3x32xbf16>,
+      %acc: tensor<1x14x8x16xf32>) -> tensor<1x14x8x16xf32> attributes {hal.executable.target = #executable_target_amdaie_xclbin_fb} {
+    %af = memref.alloc() : memref<16x3x3x16xbf16, 2 : i32>
+    %ai = memref.alloc() : memref<1x16x10x16xbf16, 2 : i32>
+    %si0 = tensor.extract_slice %in[0, 0, 0, 0] [1, 16, 10, 16] [1, 1, 1, 1] : tensor<1x16x10x32xbf16> to tensor<1x16x10x16xbf16>
+    %ti0 = bufferization.to_tensor %ai restrict writable : memref<1x16x10x16xbf16, 2 : i32> to tensor<1x16x10x16xbf16>
+    %li0 = linalg.copy ins(%si0 : tensor<1x16x10x16xbf16>) outs(%ti0 : tensor<1x16x10x16xbf16>) -> tensor<1x16x10x16xbf16>
+    %sf0 = tensor.extract_slice %f[0, 0, 0, 0] [16, 3, 3, 16] [1, 1, 1, 1] : tensor<16x3x3x32xbf16> to tensor<16x3x3x16xbf16>
+    %tf0 = bufferization.to_tensor %af restrict writable : memref<16x3x3x16xbf16, 2 : i32> to tensor<16x3x3x16xbf16>
+    %lf0 = linalg.copy ins(%sf0 : tensor<16x3x3x16xbf16>) outs(%tf0 : tensor<16x3x3x16xbf16>) -> tensor<16x3x3x16xbf16>
+    %0 = linalg.generic {indexing_maps = [#map_in, #map_f, #map_out], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]}
+        ins(%li0, %lf0 : tensor<1x16x10x16xbf16>, tensor<16x3x3x16xbf16>) outs(%acc : tensor<1x14x8x16xf32>) {
+    ^bb0(%x: bf16, %y: bf16, %z: f32):
+      %e0 = arith.extf %x : bf16 to f32
+      %e1 = arith.extf %y : bf16 to f32
+      %m = arith.mulf %e0, %e1 : f32
+      %r = arith.addf %z, %m : f32
+      linalg.yield %r : f32
+    } -> tensor<1x14x8x16xf32>
+    %si1 = tensor.extract_slice %in[0, 0, 0, 16] [1, 16, 10, 16] [1, 1, 1, 1] : tensor<1x16x10x32xbf16> to tensor<1x16x10x16xbf16>
+    %ti1 = bufferization.to_tensor %ai restrict writable : memref<1x16x10x16xbf16, 2 : i32> to tensor<1x16x10x16xbf16>
+    %li1 = linalg.copy ins(%si1 : tensor<1x16x10x16xbf16>) outs(%ti1 : tensor<1x16x10x16xbf16>) -> tensor<1x16x10x16xbf16>
+    %sf1 = tensor.extract_slice %f[0, 0, 0, 16] [16, 3, 3, 16] [1, 1, 1, 1] : tensor<16x3x3x32xbf16> to tensor<16x3x3x16xbf16>
+    %tf1 = bufferization.to_tensor %af restrict writable : memref<16x3x3x16xbf16, 2 : i32> to tensor<16x3x3x16xbf16>
+    %lf1 = linalg.copy ins(%sf1 : tensor<16x3x3x16xbf16>) outs(%tf1 : tensor<16x3x3x16xbf16>) -> tensor<16x3x3x16xbf16>
+    %1 = linalg.generic {indexing_maps = [#map_in, #map_f, #map_out], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]}
+        ins(%li1, %lf1 : tensor<1x16x10x16xbf16>, tensor<16x3x3x16xbf16>) outs(%0 : tensor<1x14x8x16xf32>) {
+    ^bb0(%x: bf16, %y: bf16, %z: f32):
+      %e0 = arith.extf %x : bf16 to f32
+      %e1 = arith.extf %y : bf16 to f32
+      %m = arith.mulf %e0, %e1 : f32
+      %r = arith.addf %z, %m : f32
+      linalg.yield %r : f32
+    } -> tensor<1x14x8x16xf32>
+    memref.dealloc %ai : memref<1x16x10x16xbf16, 2 : i32>
+    memref.dealloc %af : memref<16x3x3x16xbf16, 2 : i32>
+    return %1 : tensor<1x14x8x16xf32>
+  }
+}
+// CHECK-LABEL: func @conv_tile_local_copies(
+//   CHECK-NOT:   amdaie.conv_ukernel
+//   CHECK-NOT:   memref<16x3x3x16xbf16
+//   CHECK-NOT:   memref<1x16x10x16xbf16
+//   CHECK-DAG:   %[[AF:.+]] = memref.alloc() : memref<3x3x2x16x8xbf16, 2 : i32>
+//   CHECK-DAG:   %[[AI:.+]] = memref.alloc() : memref<1x2x16x10x8xbf16, 2 : i32>
+//       CHECK:   %[[TI0:.+]] = bufferization.to_tensor %[[AI]] restrict writable
+//       CHECK:   %[[PI0:.+]] = linalg.pack %{{.+}} outer_dims_perm = [0, 3, 1, 2] inner_dims_pos = [3] inner_tiles = [8] into %[[TI0]]
+//       CHECK:   %[[TF0:.+]] = bufferization.to_tensor %[[AF]] restrict writable
+//       CHECK:   %[[PF0:.+]] = linalg.pack %{{.+}} outer_dims_perm = [1, 2, 3, 0] inner_dims_pos = [3] inner_tiles = [8] into %[[TF0]]
+//       CHECK:   %[[R0:.+]] = iree_codegen.ukernel.generic "conv_bf16_bf16_f32_14x8x16x16_w10_k3x3" ins(%[[PI0]], %[[PF0]] :
+//       CHECK:   %[[PI1:.+]] = linalg.pack %{{.+}} into %[[TI0]]
+//       CHECK:   %[[PF1:.+]] = linalg.pack %{{.+}} into %[[TF0]]
+//       CHECK:   iree_codegen.ukernel.generic "conv_bf16_bf16_f32_14x8x16x16_w10_k3x3" ins(%[[PI1]], %[[PF1]] : {{.+}} outs(%[[R0]] :
+//   CHECK-NOT:   linalg.copy
+//   CHECK-DAG:   memref.dealloc %[[AI]]
+//   CHECK-DAG:   memref.dealloc %[[AF]]
+//   CHECK-NOT:   memref.alloc

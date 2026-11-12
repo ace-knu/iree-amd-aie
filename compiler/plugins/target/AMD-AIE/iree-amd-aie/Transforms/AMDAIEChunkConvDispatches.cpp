@@ -49,6 +49,25 @@
 // padding rows). A conv with fewer rows stays on one column but still gets the
 // FHWC filter, so the column's rows can take output-channel tiles; a dispatch
 // of another shape is left as is.
+//
+// The same rewrite pads the conv to the conv ukernel's shape contract
+// when the dispatch's target lowers it to the ukernel (`hasConvUKernel`): OW,
+// OC and IC grow to whole micro-tiles (`getConvUKernelPaddedDims`), as
+// AMDAIEPadContractionDispatches pads a matmul to its tile multiples, so the
+// tiling and the ukernel lowering only see divisible shapes. The gather reads
+// zero columns past the input (and zero channels, or the ones-channel pad's
+// value, past IC), the FHWC filter constant gets zero output and input
+// channels, and the host crops the padded columns and channels with a crop
+// dispatch (`flow.tensor.slice` only takes the outer rows). Padded outputs
+// only see zero filter taps or zero input columns and are cropped either way.
+// VGG's OW 28 and 14 become 32 and 16. A conv too short for chunks (or on a
+// one-column target) is padded the same way without chunks: a host pad
+// dispatch (merged with a ones-channel pad) grows its input, and its 6-loop
+// conv writes a new [OH, OW', OC'] binding. A filter that is not a constant
+// (a weight read from a parameter archive, or computed) cannot be rewritten
+// at compile time, so a host dispatch transposes it to FHWC and pads its
+// channels at run time, once per call. KernelDispatch warns when a conv still
+// runs without the ukernel.
 // Runs right after AMDAIEFoldBiasIntoContractionDispatches.
 
 #include "iree-amd-aie/Transforms/AMDAIEDispatchRewriteUtils.h"
@@ -66,6 +85,7 @@
 #include "mlir/Dialect/Tensor/Utils/Utils.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
 
 #define DEBUG_TYPE "iree-amdaie-chunk-conv-dispatches"
 
@@ -192,26 +212,38 @@ static ConvChunks chooseConvChunks(int64_t oh, int64_t numCols) {
   return {(oh + rows - 1) / rows, rows};
 }
 
-/// Returns HWCF filter `filter` ([KH, KW, IC, OC]) as FHWC ([OC, KH, KW, IC]).
-/// Null if its elements are not byte-sized.
-static DenseElementsAttr transposeFilterToFHWC(DenseElementsAttr filter) {
+/// Returns filter `filter`, HWCF ([KH, KW, IC, OC]) or, with `ocFirst`, FHWC
+/// ([OC, KH, KW, IC]), as FHWC [`ocPad`, KH, KW, `icPad`]: the output and
+/// input channels past the filter's are zero. Null if its elements are not
+/// byte-sized or the padded channels are fewer than the filter's.
+static DenseElementsAttr toPaddedFHWC(DenseElementsAttr filter, bool ocFirst,
+                                      int64_t ocPad, int64_t icPad) {
   auto type = cast<RankedTensorType>(filter.getType());
   Type elemType = type.getElementType();
   if (!elemType.isIntOrFloat() || elemType.getIntOrFloatBitWidth() % 8 != 0)
     return {};
   ArrayRef<int64_t> s = type.getShape();
-  int64_t KH = s[0], KW = s[1], IC = s[2], OC = s[3];
-  auto dstType = RankedTensorType::get({OC, KH, KW, IC}, elemType);
-  if (filter.isSplat()) return filter.reshape(dstType);
+  int64_t KH = ocFirst ? s[1] : s[0], KW = ocFirst ? s[2] : s[1];
+  int64_t IC = ocFirst ? s[3] : s[2], OC = ocFirst ? s[0] : s[3];
+  if (ocPad < OC || icPad < IC) return {};
+  auto dstType = RankedTensorType::get({ocPad, KH, KW, icPad}, elemType);
+  bool padded = ocPad != OC || icPad != IC;
+  if (filter.isSplat() && !padded) return filter.reshape(dstType);
   int64_t eb = elemType.getIntOrFloatBitWidth() / 8;
+  // A splat's raw data is its one element.
   ArrayRef<char> src = filter.getRawData();
-  SmallVector<char> dst(src.size());
+  // All-zero bytes are the zero of every byte-sized int and float type.
+  SmallVector<char> dst(dstType.getNumElements() * eb, 0);
   for (int64_t kh = 0; kh < KH; ++kh)
     for (int64_t kw = 0; kw < KW; ++kw)
       for (int64_t ic = 0; ic < IC; ++ic)
         for (int64_t oc = 0; oc < OC; ++oc) {
-          int64_t from = ((kh * KW + kw) * IC + ic) * OC + oc;
-          int64_t to = ((oc * KH + kh) * KW + kw) * IC + ic;
+          int64_t from =
+              filter.isSplat()
+                  ? 0
+                  : (ocFirst ? ((oc * KH + kh) * KW + kw) * IC + ic
+                             : ((kh * KW + kw) * IC + ic) * OC + oc);
+          int64_t to = ((oc * KH + kh) * KW + kw) * icPad + ic;
           std::copy_n(src.begin() + from * eb, eb, dst.begin() + to * eb);
         }
   return DenseElementsAttr::getFromRawBuffer(dstType, dst);
@@ -256,13 +288,15 @@ static IREE::Flow::DispatchOp getChannelPadDispatch(Value v, ModuleOp module,
 
 /// Creates a host dispatch (`halo_executable_<i>`) gathering `numChunks`
 /// chunks of `rows` rows of `src` ([H, W, C0]), chunk n starting at row
-/// n * `rowStride`, into [numChunks, rows, W, `channels`]. Rows past H, up to
-/// `padRows` of them, read zeros. With `channels` > C0 the chunks are written
-/// into a splat of `padValue`, which the channels after C0 keep.
+/// n * `rowStride`, into [numChunks, rows, W + `padCols`, `channels`]. Rows
+/// past H, up to `padRows` of them, and the `padCols` columns past W read
+/// zeros. With `channels` > C0 the chunks are written into a splat of
+/// `padValue`, which the channels after C0 keep.
 static Value createHaloSplitDispatch(IRRewriter &rewriter, ModuleOp module,
                                      Value src, int64_t numChunks,
                                      int64_t rows, int64_t rowStride,
-                                     int64_t padRows, int64_t channels,
+                                     int64_t padRows, int64_t padCols,
+                                     int64_t channels,
                                      TypedAttr padValue,
                                      IREE::HAL::DeviceAffinityAttr hostAffinity,
                                      int &counter) {
@@ -270,7 +304,7 @@ static Value createHaloSplitDispatch(IRRewriter &rewriter, ModuleOp module,
   MLIRContext *ctx = rewriter.getContext();
   auto srcType = cast<RankedTensorType>(src.getType());
   Type elemType = srcType.getElementType();
-  int64_t width = srcType.getDimSize(1);
+  int64_t width = srcType.getDimSize(1) + padCols;
   auto gatherType = RankedTensorType::get(
       {numChunks, rows, width, srcType.getDimSize(2)}, elemType);
   auto dstType =
@@ -292,7 +326,7 @@ static Value createHaloSplitDispatch(IRRewriter &rewriter, ModuleOp module,
   Value loaded =
       DispatchTensorLoadOp::create(fb, loc, srcType, entry->getArgument(0),
                                    /*sourceDynamicDims=*/ValueRange{});
-  if (padRows > 0) {
+  if (padRows > 0 || padCols > 0) {
     auto paddedType = RankedTensorType::get(
         {srcType.getDimSize(0) + padRows, width, srcType.getDimSize(2)},
         elemType);
@@ -343,30 +377,117 @@ static Value createHaloSplitDispatch(IRRewriter &rewriter, ModuleOp module,
   return dispatchOp.getResult(0);
 }
 
-/// Rewrites the executable func of `info` to the chunked conv: the input
-/// binding becomes [numChunks, S + KH - 1, W, IC] (S = `rowsPerChunk`), the
-/// filter binding FHWC when `toFHWC`, and the output a new writeonly
-/// [numChunks, S, OW, OC] binding appended after the others (the old output
-/// binding goes away).
-static void chunkExecutable(IRRewriter &rewriter, func::FuncOp func,
-                            ConvChunkInfo &info, int64_t numChunks,
-                            int64_t rowsPerChunk, bool toFHWC) {
+/// Creates a host dispatch (`filter_executable_<i>`) writing filter `filter`,
+/// HWCF ([KH, KW, IC, OC]) or, with `ocFirst`, FHWC ([OC, KH, KW, IC]), as
+/// FHWC [`ocPad`, KH, KW, `icPad`] into a zero splat it is tied to: the
+/// runtime form of `toPaddedFHWC` for a filter that is not a constant. The
+/// output and input channels past the filter's stay zero.
+static Value createPaddedFHWCDispatch(
+    IRRewriter &rewriter, ModuleOp module, Value filter, bool ocFirst,
+    int64_t ocPad, int64_t icPad, IREE::HAL::DeviceAffinityAttr hostAffinity,
+    int &counter) {
+  Location loc = filter.getLoc();
+  MLIRContext *ctx = rewriter.getContext();
+  auto srcType = cast<RankedTensorType>(filter.getType());
+  Type elemType = srcType.getElementType();
+  ArrayRef<int64_t> s = srcType.getShape();
+  int64_t KH = ocFirst ? s[1] : s[0], KW = ocFirst ? s[2] : s[1];
+  int64_t IC = ocFirst ? s[3] : s[2], OC = ocFirst ? s[0] : s[3];
+  auto fhwcType = RankedTensorType::get({OC, KH, KW, IC}, elemType);
+  auto dstType = RankedTensorType::get({ocPad, KH, KW, icPad}, elemType);
+  auto inBinding = DispatchTensorType::get(TensorAccess::ReadOnly, srcType);
+  auto outBinding = DispatchTensorType::get(TensorAccess::ReadWrite, dstType);
+  std::string idx = std::to_string(counter++);
+
+  // Worker func: the filter, transposed to FHWC unless it is, stored at the
+  // low corner of the splat.
+  auto funcOp = func::FuncOp::create(
+      loc, "filter_dispatch_" + idx,
+      rewriter.getFunctionType({inBinding, outBinding}, {}));
+  funcOp.setPublic();
+  Block *entry = funcOp.addEntryBlock();
+  OpBuilder fb = OpBuilder::atBlockBegin(entry);
+  Value value =
+      DispatchTensorLoadOp::create(fb, loc, srcType, entry->getArgument(0),
+                                   /*sourceDynamicDims=*/ValueRange{});
+  if (!ocFirst) {
+    Value empty =
+        tensor::EmptyOp::create(fb, loc, fhwcType.getShape(), elemType);
+    AffineExpr oc, kh, kw, ic;
+    bindDims(ctx, oc, kh, kw, ic);
+    SmallVector<AffineMap> maps = {
+        AffineMap::get(4, 0, {kh, kw, ic, oc}, ctx),
+        AffineMap::getMultiDimIdentityMap(4, ctx)};
+    value = linalg::GenericOp::create(
+                fb, loc, TypeRange{fhwcType}, ValueRange{value},
+                ValueRange{empty}, maps,
+                SmallVector<utils::IteratorType>(
+                    4, utils::IteratorType::parallel),
+                [](OpBuilder &b, Location l, ValueRange args) {
+                  linalg::YieldOp::create(b, l, args[0]);
+                })
+                .getResult(0);
+  }
+  SmallVector<OpFoldResult> offsets(4, fb.getIndexAttr(0));
+  SmallVector<OpFoldResult> strides(4, fb.getIndexAttr(1));
+  SmallVector<OpFoldResult> sizes;
+  for (int64_t d : fhwcType.getShape()) sizes.push_back(fb.getIndexAttr(d));
+  DispatchTensorStoreOp::create(fb, loc, value, entry->getArgument(1),
+                                /*targetDynamicDims=*/ValueRange{}, offsets,
+                                sizes, strides);
+  func::ReturnOp::create(fb, loc);
+  IREE::Flow::ExecutableExportOp exportOp =
+      createExecutable(module, funcOp, "filter_executable_" + idx);
+
+  Value zero = arith::ConstantOp::create(rewriter, loc,
+                                         rewriter.getZeroAttr(elemType));
+  auto splatOp = IREE::Flow::TensorSplatOp::create(
+      rewriter, loc, dstType, zero, /*result_dims=*/ValueRange{});
+  splatOp->setAttr("stream.affinity", hostAffinity);
+  auto dispatchOp = IREE::Flow::DispatchOp::create(
+      rewriter, loc, exportOp, /*workload=*/ValueRange{}, TypeRange{dstType},
+      /*result_dims=*/ValueRange{}, ValueRange{filter, splatOp.getResult()},
+      /*argument_dims=*/ValueRange{}, rewriter.getIndexArrayAttr({1}));
+  dispatchOp->setAttr("stream.affinity", hostAffinity);
+  return dispatchOp.getResult(0);
+}
+
+/// Rewrites the executable func of `info` to the conv on `padded` output
+/// columns, output channels and input channels, chunked when `numChunks` > 1:
+///   * chunked: the input binding becomes [numChunks, S + KH - 1,
+///     W + padded.ow - OW, padded.ic] (S = `rowsPerChunk`) and the output a
+///     new writeonly [numChunks, S, padded.ow, padded.oc] binding;
+///   * unchunked: the input binding becomes [H, W + padded.ow - OW,
+///     padded.ic] and the output a new writeonly [OH, padded.ow, padded.oc]
+///     binding (the conv's 6 loops, a generic's).
+/// The filter binding becomes FHWC [padded.oc, KH, KW, padded.ic] when
+/// `newFilter`. The new output binding is appended after the others, and the
+/// old one goes away.
+static void rewriteConvExecutable(IRRewriter &rewriter, func::FuncOp func,
+                                  ConvChunkInfo &info, int64_t numChunks,
+                                  int64_t rowsPerChunk,
+                                  ConvUKernelDims padded, bool newFilter) {
   MLIRContext *ctx = func.getContext();
   Location loc = info.conv.getLoc();
+  bool chunked = numChunks > 1;
   SmallVector<int64_t> bounds = info.conv.getStaticLoopRanges();
-  int64_t ow = bounds[info.dims.ow];
-  int64_t oc = bounds[info.dims.oc], kh = bounds[info.dims.kh];
-  int64_t kw = bounds[info.dims.kw], ic = bounds[info.dims.ic];
+  int64_t ow = padded.ow, oc = padded.oc, ic = padded.ic;
+  int64_t kh = bounds[info.dims.kh], kw = bounds[info.dims.kw];
   auto inType = cast<RankedTensorType>(info.inLoad.getType());
-  growBinding(rewriter, info.inArg, info.inLoad,
-              {numChunks, rowsPerChunk + kh - 1, inType.getDimSize(1),
-               inType.getDimSize(2)});
-  if (toFHWC)
+  int64_t inWidth = inType.getDimSize(1) + ow - bounds[info.dims.ow];
+  if (chunked)
+    growBinding(rewriter, info.inArg, info.inLoad,
+                {numChunks, rowsPerChunk + kh - 1, inWidth, ic});
+  else
+    growBinding(rewriter, info.inArg, info.inLoad,
+                {inType.getDimSize(0), inWidth, ic});
+  if (newFilter)
     growBinding(rewriter, info.filterArg, info.filterLoad, {oc, kh, kw, ic});
 
-  // Loops (n, oh, ow, oc, kh, kw, ic).
   rewriter.setInsertionPoint(info.store);
-  SmallVector<int64_t> outShape = {numChunks, rowsPerChunk, ow, oc};
+  SmallVector<int64_t> outShape =
+      chunked ? SmallVector<int64_t>{numChunks, rowsPerChunk, ow, oc}
+              : SmallVector<int64_t>{bounds[info.dims.oh], ow, oc};
   auto newEmpty = [&](Value like) {
     return tensor::EmptyOp::create(
         rewriter, loc, outShape,
@@ -376,18 +497,33 @@ static void chunkExecutable(IRRewriter &rewriter, func::FuncOp func,
       linalg::FillOp::create(rewriter, loc, info.fill.getInputs(),
                              ValueRange{newEmpty(info.conv->getResult(0))})
           .getResult(0);
-  AffineExpr dN, dOH, dOW, dOC, dKH, dKW, dIC;
-  bindDims(ctx, dN, dOH, dOW, dOC, dKH, dKW, dIC);
-  auto map = [&](ArrayRef<AffineExpr> results) {
-    return AffineMap::get(7, 0, results, ctx);
-  };
-  SmallVector<AffineMap> maps = {
-      map({dN, dOH + dKH, dOW + dKW, dIC}),
-      toFHWC || info.dims.filterOcFirst ? map({dOC, dKH, dKW, dIC})
-                                        : map({dKH, dKW, dIC, dOC}),
-      map({dN, dOH, dOW, dOC})};
-  SmallVector<utils::IteratorType> iterators(4, utils::IteratorType::parallel);
-  iterators.append(3, utils::IteratorType::reduction);
+  SmallVector<AffineMap> maps;
+  SmallVector<utils::IteratorType> iterators;
+  if (chunked) {
+    // Loops (n, oh, ow, oc, kh, kw, ic).
+    AffineExpr dN, dOH, dOW, dOC, dKH, dKW, dIC;
+    bindDims(ctx, dN, dOH, dOW, dOC, dKH, dKW, dIC);
+    auto map = [&](ArrayRef<AffineExpr> results) {
+      return AffineMap::get(7, 0, results, ctx);
+    };
+    maps = {map({dN, dOH + dKH, dOW + dKW, dIC}),
+            newFilter || info.dims.filterOcFirst ? map({dOC, dKH, dKW, dIC})
+                                                 : map({dKH, dKW, dIC, dOC}),
+            map({dN, dOH, dOW, dOC})};
+    iterators.assign(4, utils::IteratorType::parallel);
+    iterators.append(3, utils::IteratorType::reduction);
+  } else {
+    // The conv's own loops; only the filter map changes, to FHWC.
+    maps = info.conv.getIndexingMapsArray();
+    if (newFilter)
+      maps[1] = AffineMap::get(info.conv.getNumLoops(), 0,
+                               {getAffineDimExpr(info.dims.oc, ctx),
+                                getAffineDimExpr(info.dims.kh, ctx),
+                                getAffineDimExpr(info.dims.kw, ctx),
+                                getAffineDimExpr(info.dims.ic, ctx)},
+                               ctx);
+    iterators = info.conv.getIteratorTypesArray();
+  }
   auto conv = linalg::GenericOp::create(
       rewriter, loc, TypeRange{fill.getType()},
       ValueRange{info.conv.getDpsInputOperand(0)->get(),
@@ -396,13 +532,14 @@ static void chunkExecutable(IRRewriter &rewriter, func::FuncOp func,
   IRMapping convMapping;
   info.conv->getRegion(0).cloneInto(&conv.getRegion(), convMapping);
   Value value = conv.getResult(0);
-  AffineMap identity = AffineMap::getMultiDimIdentityMap(4, ctx);
+  unsigned rank = outShape.size();
+  AffineMap identity = AffineMap::getMultiDimIdentityMap(rank, ctx);
   for (linalg::GenericOp old : info.epilogue) {
     Value init = newEmpty(old->getResult(0));
     auto generic = linalg::GenericOp::create(
         rewriter, old.getLoc(), TypeRange{init.getType()}, ValueRange{value},
         ValueRange{init}, ArrayRef<AffineMap>{identity, identity},
-        SmallVector<utils::IteratorType>(4, utils::IteratorType::parallel));
+        SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel));
     IRMapping mapping;
     old.getRegion().cloneInto(&generic.getRegion(), mapping);
     value = generic.getResult(0);
@@ -445,10 +582,13 @@ static LogicalResult useFHWCFilter(
   if (!conv) return failure();
   unsigned filterArgNo = info.filterArg.getArgNumber();
   Value filter = dispatch.getArguments()[filterArgNo];
+  SmallVector<int64_t> bounds = conv.getStaticLoopRanges();
   IREE::Util::GlobalOp filterGlobal;
   DenseElementsAttr attr = getConstantValue(filter, &filterGlobal);
   DenseElementsAttr fhwc =
-      attr ? transposeFilterToFHWC(attr) : DenseElementsAttr();
+      attr ? toPaddedFHWC(attr, /*ocFirst=*/false, bounds[info.dims.oc],
+                          bounds[info.dims.ic])
+           : DenseElementsAttr();
   if (!fhwc) return failure();
 
   rewriter.setInsertionPoint(dispatch);
@@ -456,7 +596,6 @@ static LogicalResult useFHWCFilter(
       rewriter, module, dispatch.getLoc(),
       "__conv_fhwc_weight_" + std::to_string(counter++), fhwc, filterGlobal,
       replacedGlobals);
-  SmallVector<int64_t> bounds = conv.getStaticLoopRanges();
   growBinding(rewriter, info.filterArg, info.filterLoad,
               {bounds[info.dims.oc], bounds[info.dims.kh],
                bounds[info.dims.kw], bounds[info.dims.ic]});
@@ -516,10 +655,48 @@ void AMDAIEChunkConvDispatchesPass::runOnOperation() {
     ConvChunks chunks =
         chooseConvChunks(oh, getConfigNumColumns(target).value_or(1));
     int64_t numChunks = chunks.numChunks, rowsPerChunk = chunks.rowsPerChunk;
-    int64_t padRows = numChunks * rowsPerChunk - oh;
-    if (numChunks < 2) {
-      // Too few rows for chunks: the conv stays on one column, whose rows can
-      // only take output-channel tiles of an FHWC filter (see `ConvTiling`).
+    bool chunked = numChunks > 1;
+    int64_t padRows = chunked ? numChunks * rowsPerChunk - oh : 0;
+
+    // The dims the conv ukernel needs (see the file comment): padded OW, OC
+    // and IC when the target lowers this conv to it, decided before anything
+    // is rewritten. The ukernel takes an FHWC filter only: a constant filter
+    // becomes a padded FHWC constant, any other one is transposed and padded
+    // by a host dispatch at run time (`runtimeFilter`).
+    int64_t ic = bounds[info->dims.ic];
+    unsigned filterArgNo = info->filterArg.getArgNumber();
+    Value filter = dispatch.getArguments()[filterArgNo];
+    IREE::Util::GlobalOp filterGlobal;
+    DenseElementsAttr filterAttr = getConstantValue(filter, &filterGlobal);
+    // The FHWC filter constant for dims `d`: null when the filter needs no
+    // change (FHWC with d's channels) or cannot get one (not a constant).
+    auto fhwcFor = [&](ConvUKernelDims d) -> DenseElementsAttr {
+      if (info->dims.filterOcFirst && d.oc == oc && d.ic == ic) return {};
+      return filterAttr ? toPaddedFHWC(filterAttr, info->dims.filterOcFirst,
+                                       d.oc, d.ic)
+                        : DenseElementsAttr();
+    };
+    ConvUKernelDims padded = {ow, oc, ic};
+    DenseElementsAttr fhwc = fhwcFor(padded);
+    bool runtimeFilter = false;
+    std::optional<AMDAIEDevice> device = getConfigAMDAIEDevice(target);
+    if (device &&
+        hasConvUKernel(*device, target.getConfiguration(),
+                       getElementTypeOrSelf(info->inLoad.getType()),
+                       getElementTypeOrSelf(info->filterLoad.getType()),
+                       getElementTypeOrSelf(info->fill.getResult(0)))) {
+      ConvUKernelDims want = getConvUKernelPaddedDims(ow, oc, ic);
+      padded = want;
+      fhwc = fhwcFor(want);
+      runtimeFilter = !fhwc && !(info->dims.filterOcFirst && want.oc == oc &&
+                                 want.ic == ic);
+    }
+    bool pad = padded.ow != ow || padded.oc != oc || padded.ic != ic;
+    if (!chunked &&
+        !((pad || runtimeFilter) && isa<linalg::GenericOp>(info->conv))) {
+      // Too few rows for chunks and nothing for the ukernel to rewrite: the
+      // conv stays on one column, whose rows can only take output-channel
+      // tiles of an FHWC filter (see `ConvTiling`).
       if (!info->dims.filterOcFirst)
         (void)useFHWCFilter(rewriter, module, dispatch, func, *info, counter,
                             replacedGlobals);
@@ -534,7 +711,6 @@ void AMDAIEChunkConvDispatchesPass::runOnOperation() {
     Value tiedDest = dispatch.getTiedResultOperand(result);
     unsigned numArgs = dispatch.getArguments().size();
     unsigned inArgNo = info->inArg.getArgNumber();
-    unsigned filterArgNo = info->filterArg.getArgNumber();
     unsigned outArgNo = info->outArg.getArgNumber();
     if (tiedDest ? numArgs != 3 || dispatch.getArguments()[outArgNo] != tiedDest
                  : numArgs != 2 || outArgNo != 2)
@@ -545,60 +721,78 @@ void AMDAIEChunkConvDispatchesPass::runOnOperation() {
             valueType.getShape())
       continue;  // a partial write of a writeonly result
 
-    // Host: the chunked input, merged with a ones-channel pad, and the FHWC
-    // filter.
+    // Host: the input, chunked or padded and merged with a ones-channel pad,
+    // and the FHWC filter. The values the padding adds past W and IC only
+    // reach padded outputs or zero filter taps.
     rewriter.setInsertionPoint(dispatch);
     Value in = dispatch.getArguments()[inArgNo];
+    auto inType = cast<RankedTensorType>(in.getType());
     TypedAttr padValue;
     IREE::Flow::DispatchOp padDispatch =
         getChannelPadDispatch(in, module, padValue);
     Value src = padDispatch ? padDispatch.getArguments()[0] : in;
-    Value chunked = createHaloSplitDispatch(
-        rewriter, module, src, numChunks, rowsPerChunk + kh - 1, rowsPerChunk,
-        padRows, cast<RankedTensorType>(in.getType()).getDimSize(2), padValue,
-        hostAffinity, counter);
-    Value filter = dispatch.getArguments()[filterArgNo];
+    if (!padValue) padValue = rewriter.getZeroAttr(inType.getElementType());
+    int64_t channels = inType.getDimSize(2) + padded.ic - ic;
+    Value newIn =
+        chunked
+            ? createHaloSplitDispatch(rewriter, module, src, numChunks,
+                                      rowsPerChunk + kh - 1, rowsPerChunk,
+                                      padRows, padded.ow - ow, channels,
+                                      padValue, hostAffinity, counter)
+            : createPaddingDispatch(
+                  rewriter, module, src,
+                  {inType.getDimSize(0),
+                   inType.getDimSize(1) + padded.ow - ow, channels},
+                  hostAffinity, counter, padValue);
     Value newFilter = filter;
-    if (!info->dims.filterOcFirst) {
-      IREE::Util::GlobalOp filterGlobal;
-      DenseElementsAttr fhwc;
-      if (DenseElementsAttr attr = getConstantValue(filter, &filterGlobal))
-        fhwc = transposeFilterToFHWC(attr);
-      if (fhwc)
-        newFilter = createReplacementConstant(
-            rewriter, module, dispatch.getLoc(),
-            "__conv_fhwc_weight_" + std::to_string(counter++), fhwc,
-            filterGlobal, replacedGlobals);
-    }
+    if (fhwc)
+      newFilter = createReplacementConstant(
+          rewriter, module, dispatch.getLoc(),
+          "__conv_fhwc_weight_" + std::to_string(counter++), fhwc,
+          filterGlobal, replacedGlobals);
+    else if (runtimeFilter)
+      newFilter = createPaddedFHWCDispatch(
+          rewriter, module, filter, info->dims.filterOcFirst, padded.oc,
+          padded.ic, hostAffinity, counter);
     bool toFHWC = newFilter != filter;
 
-    // Executable, then the chunked dispatch read back as rows.
-    chunkExecutable(rewriter, func, *info, numChunks, rowsPerChunk, toFHWC);
+    // Executable, then the dispatch read back as [OH, OW, OC].
+    rewriteConvExecutable(rewriter, func, *info, numChunks, rowsPerChunk,
+                          padded, toFHWC);
     rewriter.setInsertionPoint(dispatch);
     SmallVector<Value> args;
     for (auto [i, arg] : llvm::enumerate(dispatch.getArguments())) {
       if (tiedDest && i == outArgNo) continue;
-      args.push_back(i == inArgNo       ? chunked
+      args.push_back(i == inArgNo       ? newIn
                      : i == filterArgNo ? newFilter
                                         : arg);
     }
     auto exportOp =
         SymbolTable::lookupNearestSymbolFrom<IREE::Flow::ExecutableExportOp>(
             dispatch, llvm::to_vector(dispatch.getEntryPointRefs()).front());
-    auto chunkedType = RankedTensorType::get(
-        {numChunks, rowsPerChunk, ow, oc}, valueType.getElementType());
+    Type elemType = valueType.getElementType();
+    auto newType =
+        chunked ? RankedTensorType::get(
+                      {numChunks, rowsPerChunk, padded.ow, padded.oc}, elemType)
+                : RankedTensorType::get({oh, padded.ow, padded.oc}, elemType);
     auto newDispatch = IREE::Flow::DispatchOp::create(
         rewriter, dispatch.getLoc(), exportOp, /*workload=*/ValueRange{},
-        TypeRange{chunkedType}, /*result_dims=*/ValueRange{}, args,
+        TypeRange{newType}, /*result_dims=*/ValueRange{}, args,
         /*argument_dims=*/ValueRange{}, /*tied_operands=*/ArrayAttr{});
     newDispatch->setAttr("stream.affinity",
                          dispatch->getAttr("stream.affinity"));
-    auto rowsType = RankedTensorType::get({numChunks * rowsPerChunk, ow, oc},
-                                          valueType.getElementType());
-    Value rows = IREE::Flow::TensorReshapeOp::create(
-        rewriter, dispatch.getLoc(), rowsType, newDispatch.getResult(0),
-        /*source_dims=*/ValueRange{}, /*result_dims=*/ValueRange{});
-    if (padRows > 0) {
+    Value rows = newDispatch.getResult(0);
+    if (chunked)
+      rows = IREE::Flow::TensorReshapeOp::create(
+          rewriter, dispatch.getLoc(),
+          RankedTensorType::get(
+              {numChunks * rowsPerChunk, padded.ow, padded.oc}, elemType),
+          rows, /*source_dims=*/ValueRange{}, /*result_dims=*/ValueRange{});
+    if (padded.ow != ow || padded.oc != oc) {
+      // Padded columns or channels: inner dims, cropped by a host dispatch.
+      rows = createCropDispatch(rewriter, module, rows, valueType.getShape(),
+                                hostAffinity, counter);
+    } else if (padRows > 0) {
       // The first OH rows: a contiguous outer-dim range of the chunks.
       auto index = [&](int64_t v) -> Value {
         return arith::ConstantIndexOp::create(rewriter, dispatch.getLoc(), v);

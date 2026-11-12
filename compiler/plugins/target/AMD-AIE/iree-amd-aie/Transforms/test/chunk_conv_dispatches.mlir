@@ -601,3 +601,188 @@ module {
     util.return %0, %1 : tensor<7x4x2xf32>, tensor<5x2x2xf32>
   }
 }
+
+// -----
+
+// With the conv ukernel on the target (`ukernels = "all"`, npu4, bf16 x bf16
+// -> f32), the chunked conv is also padded to whole ukernel micro-tiles:
+// OW 12 -> 16, OC 2 -> 16 and IC 3 -> 8. The gather reads 4 zero columns past
+// the input and writes into a zero splat for the extra channels, the FHWC
+// filter gets zero output and input channels, and a host crop dispatch takes
+// the [4, 12, 2] corner of the [4, 16, 16] rows.
+
+// CHECK-LABEL: util.global private @__conv_fhwc_weight_1
+// CHECK-SAME:    tensor<16x3x3x8xbf16>
+// CHECK-LABEL: func.func @conv_uk_pad
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x4x18x8xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<16x3x3x8xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2x16x16xf32>>
+// CHECK:         linalg.generic
+// CHECK-SAME:      ins(%{{.+}}, %{{.+}} : tensor<2x4x18x8xbf16>, tensor<16x3x3x8xbf16>) outs(%{{.+}} : tensor<2x2x16x16xf32>)
+// CHECK-LABEL: func.func @halo_dispatch_0
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readwrite:tensor<2x4x18x8xbf16>>
+// CHECK:         tensor.pad
+// CHECK:         tensor<6x18x3xbf16>
+// CHECK:         linalg.generic
+// CHECK-SAME:      ins(%{{.+}} : tensor<6x18x3xbf16>) outs(%{{.+}} : tensor<2x4x18x3xbf16>)
+// CHECK-LABEL: func.func @crop_dispatch_2
+// CHECK:         tensor.extract_slice %{{.+}}[0, 0, 0] [4, 12, 2] [1, 1, 1] : tensor<4x16x16xf32> to tensor<4x12x2xf32>
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[SPLAT:.+]] = flow.tensor.splat %{{.+}} : tensor<2x4x18x8xbf16>
+// CHECK:         %[[IN:.+]] = flow.dispatch @halo_executable_0::@halo_dispatch_0(%arg0, %[[SPLAT]])
+// CHECK:         %[[OUT:.+]] = flow.dispatch @dispatch_0::@conv_uk_pad(%[[IN]], %{{.+}}) {{.*}} -> tensor<2x2x16x16xf32>
+// CHECK:         %[[ROWS:.+]] = flow.tensor.reshape %[[OUT]] : tensor<2x2x16x16xf32> -> tensor<4x16x16xf32>
+// CHECK:         %[[CROP:.+]] = flow.dispatch @crop_executable_2::@crop_dispatch_2(%[[ROWS]]) {stream.affinity = #hal.device.affinity<@cpu>} : (tensor<4x16x16xf32>) -> tensor<4x12x2xf32>
+// CHECK:         util.return %[[CROP]]
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "all"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  util.global private @weight {stream.affinity.default = #hal.device.affinity<@cpu>} = dense<1.0> : tensor<3x3x3x2xbf16>
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv_uk_pad workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv_uk_pad(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x12x2xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [6, 14, 3], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>> -> tensor<6x14x3xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0, 0], sizes = [3, 3, 3, 2], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>> -> tensor<3x3x3x2xbf16>
+        %2 = tensor.empty() : tensor<4x12x2xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<4x12x2xf32>) -> tensor<4x12x2xf32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d3, d4, d5, d2)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%0, %1 : tensor<6x14x3xbf16>, tensor<3x3x3x2xbf16>) outs(%3 : tensor<4x12x2xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %5 = arith.extf %in : bf16 to f32
+          %6 = arith.extf %in_0 : bf16 to f32
+          %7 = arith.mulf %5, %6 : f32
+          %8 = arith.addf %out, %7 : f32
+          linalg.yield %8 : f32
+        } -> tensor<4x12x2xf32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0, 0], sizes = [4, 12, 2], strides = [1, 1, 1] : tensor<4x12x2xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x12x2xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<6x14x3xbf16>) -> tensor<4x12x2xf32> {
+    %w = util.global.load immutable @weight : tensor<3x3x3x2xbf16>
+    %0 = flow.dispatch @dispatch_0::@conv_uk_pad(%arg0, %w) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<6x14x3xbf16>, tensor<3x3x3x2xbf16>) -> tensor<4x12x2xf32>
+    util.return %0 : tensor<4x12x2xf32>
+  }
+}
+
+// -----
+
+// The same conv on a one-column target: OH 4 is one chunk, so the conv keeps
+// its 6 loops and is padded without chunks. A host pad dispatch grows the
+// input to [6, 18, 8] (OW 12 -> 16 plus the window, IC 3 -> 8), the filter
+// becomes a padded FHWC constant, the conv writes [4, 16, 16], and a host crop
+// dispatch takes the [4, 12, 2] corner.
+
+// CHECK-LABEL: util.global private @__conv_fhwc_weight_1
+// CHECK-SAME:    tensor<16x3x3x8xbf16>
+// CHECK-LABEL: func.func @conv_uk_pad_1col
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x18x8xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<16x3x3x8xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x16x16xf32>>
+// CHECK:         linalg.generic
+// CHECK-SAME:      iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]
+// CHECK-SAME:      ins(%{{.+}}, %{{.+}} : tensor<6x18x8xbf16>, tensor<16x3x3x8xbf16>) outs(%{{.+}} : tensor<4x16x16xf32>)
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[SPLAT:.+]] = flow.tensor.splat %{{.+}} : tensor<6x18x8xbf16>
+// CHECK:         %[[IN:.+]] = flow.dispatch @pad_executable_0::@pad_dispatch_0(%arg0, %[[SPLAT]]) {{.*}} -> %[[SPLAT]]
+// CHECK:         %[[OUT:.+]] = flow.dispatch @dispatch_0::@conv_uk_pad_1col(%[[IN]], %{{.+}}) {{.*}} -> tensor<4x16x16xf32>
+// CHECK:         %[[CROP:.+]] = flow.dispatch @crop_executable_2::@crop_dispatch_2(%[[OUT]]) {{.*}} : (tensor<4x16x16xf32>) -> tensor<4x12x2xf32>
+// CHECK:         util.return %[[CROP]]
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 1 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "all"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  util.global private @weight {stream.affinity.default = #hal.device.affinity<@cpu>} = dense<1.0> : tensor<3x3x3x2xbf16>
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv_uk_pad_1col workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv_uk_pad_1col(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x12x2xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [6, 14, 3], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>> -> tensor<6x14x3xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0, 0], sizes = [3, 3, 3, 2], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>> -> tensor<3x3x3x2xbf16>
+        %2 = tensor.empty() : tensor<4x12x2xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<4x12x2xf32>) -> tensor<4x12x2xf32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d3, d4, d5, d2)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%0, %1 : tensor<6x14x3xbf16>, tensor<3x3x3x2xbf16>) outs(%3 : tensor<4x12x2xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %5 = arith.extf %in : bf16 to f32
+          %6 = arith.extf %in_0 : bf16 to f32
+          %7 = arith.mulf %5, %6 : f32
+          %8 = arith.addf %out, %7 : f32
+          linalg.yield %8 : f32
+        } -> tensor<4x12x2xf32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0, 0], sizes = [4, 12, 2], strides = [1, 1, 1] : tensor<4x12x2xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x12x2xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<6x14x3xbf16>) -> tensor<4x12x2xf32> {
+    %w = util.global.load immutable @weight : tensor<3x3x3x2xbf16>
+    %0 = flow.dispatch @dispatch_0::@conv_uk_pad_1col(%arg0, %w) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<6x14x3xbf16>, tensor<3x3x3x2xbf16>) -> tensor<4x12x2xf32>
+    util.return %0 : tensor<4x12x2xf32>
+  }
+}
+
+// -----
+
+// With a filter that is not a constant (here a function argument), a host
+// dispatch transposes it to FHWC and pads its channels at run time: it writes
+// the HWCF [3, 3, 3, 2] filter as [2, 3, 3, 3] into a [16, 3, 3, 8] zero
+// splat. The rest is padded as with a constant filter.
+
+// CHECK-DAG:   #[[$TOFHWC:.+]] = affine_map<(d0, d1, d2, d3) -> (d1, d2, d3, d0)>
+// CHECK-LABEL: func.func @conv_uk_filter_arg
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x4x18x8xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<16x3x3x8xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2x16x16xf32>>
+// CHECK-LABEL: func.func @filter_dispatch_1
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readwrite:tensor<16x3x3x8xbf16>>
+// CHECK:         %[[T:.+]] = linalg.generic {indexing_maps = [#[[$TOFHWC]], #{{.+}}]
+// CHECK-SAME:      ins(%{{.+}} : tensor<3x3x3x2xbf16>) outs(%{{.+}} : tensor<2x3x3x3xbf16>)
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %[[T]], %arg1, offsets = [0, 0, 0, 0], sizes = [2, 3, 3, 3]
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[FSPLAT:.+]] = flow.tensor.splat %{{.+}} : tensor<16x3x3x8xbf16>
+// CHECK:         %[[F:.+]] = flow.dispatch @filter_executable_1::@filter_dispatch_1(%arg1, %[[FSPLAT]]) {stream.affinity = #hal.device.affinity<@cpu>} : (tensor<3x3x3x2xbf16>, tensor<16x3x3x8xbf16>) -> %[[FSPLAT]]
+// CHECK:         %[[OUT:.+]] = flow.dispatch @dispatch_0::@conv_uk_filter_arg(%{{.+}}, %[[F]]) {{.*}} -> tensor<2x2x16x16xf32>
+// CHECK:         flow.dispatch @crop_executable_2::@crop_dispatch_2
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "all"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv_uk_filter_arg workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv_uk_filter_arg(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x12x2xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [6, 14, 3], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x14x3xbf16>> -> tensor<6x14x3xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0, 0], sizes = [3, 3, 3, 2], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x3x3x2xbf16>> -> tensor<3x3x3x2xbf16>
+        %2 = tensor.empty() : tensor<4x12x2xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<4x12x2xf32>) -> tensor<4x12x2xf32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d3, d4, d5, d2)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%0, %1 : tensor<6x14x3xbf16>, tensor<3x3x3x2xbf16>) outs(%3 : tensor<4x12x2xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %5 = arith.extf %in : bf16 to f32
+          %6 = arith.extf %in_0 : bf16 to f32
+          %7 = arith.mulf %5, %6 : f32
+          %8 = arith.addf %out, %7 : f32
+          linalg.yield %8 : f32
+        } -> tensor<4x12x2xf32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0, 0], sizes = [4, 12, 2], strides = [1, 1, 1] : tensor<4x12x2xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x12x2xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<6x14x3xbf16>, %w: tensor<3x3x3x2xbf16>) -> tensor<4x12x2xf32> {
+    %0 = flow.dispatch @dispatch_0::@conv_uk_filter_arg(%arg0, %w) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<6x14x3xbf16>, tensor<3x3x3x2xbf16>) -> tensor<4x12x2xf32>
+    util.return %0 : tensor<4x12x2xf32>
+  }
+}

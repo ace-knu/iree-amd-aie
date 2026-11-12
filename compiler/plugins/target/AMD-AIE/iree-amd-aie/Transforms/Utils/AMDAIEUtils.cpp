@@ -114,6 +114,7 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
       {"zero_fill", {"f32"}, /*transposeB=*/false},
       {"zero_fill", {"i32"}, /*transposeB=*/false},
       {"trunci", {"i32", "i8"}, /*transposeB=*/false},
+      {"conv", {"bf16", "bf16", "f32"}, /*transposeB=*/false},
   };
   auto isUKernel = [&](const UKernelTemplate &t) {
     return t.ukernelName == ukernelName;
@@ -131,6 +132,19 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
              return s == typeToString(type);
            });
   });
+}
+
+bool isConvUKernelTile(int64_t ow, int64_t oc, int64_t ic) {
+  return ow % kConvUKernelOW == 0 && oc % kConvUKernelOC == 0 &&
+         ic % kConvUKernelIC == 0;
+}
+
+ConvUKernelDims getConvUKernelPaddedDims(int64_t ow, int64_t oc, int64_t ic) {
+  auto up = [](int64_t v, int64_t m) -> int64_t {
+    return (v + m - 1) / m * m;
+  };
+  return {up(ow, kConvUKernelOW), up(oc, kConvUKernelOC),
+          up(ic, kConvUKernelIC)};
 }
 
 bool isGemvShape(int64_t m, bool transposeB) { return m == 1 && transposeB; }
@@ -1045,12 +1059,35 @@ static int64_t alignedCoreBufferBytes(int64_t nBytes) {
   return llvm::divideCeil(nBytes, alignment) * alignment;
 }
 
+static FailureOr<ConvTiling> chooseConvTilingImpl(
+    ArrayRef<int64_t> bounds, const ConvDims &dims, int64_t bytesIn,
+    int64_t bytesFilter, int64_t bytesOut, int64_t numRows, int64_t numCols,
+    int64_t l1Limit, int64_t bytesEpilogue, bool convUKernel);
+
 FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
                                        const ConvDims &dims, int64_t bytesIn,
                                        int64_t bytesFilter, int64_t bytesOut,
                                        int64_t numRows, int64_t numCols,
                                        int64_t l1Limit,
-                                       int64_t bytesEpilogue) {
+                                       int64_t bytesEpilogue,
+                                       bool convUKernel) {
+  if (convUKernel) {
+    FailureOr<ConvTiling> t =
+        chooseConvTilingImpl(bounds, dims, bytesIn, bytesFilter, bytesOut,
+                             numRows, numCols, l1Limit, bytesEpilogue,
+                             /*convUKernel=*/true);
+    if (succeeded(t)) return t;
+  }
+  return chooseConvTilingImpl(bounds, dims, bytesIn, bytesFilter, bytesOut,
+                              numRows, numCols, l1Limit, bytesEpilogue,
+                              /*convUKernel=*/false);
+}
+
+/// `chooseConvTiling` with the conv ukernel's tile constraint on or off.
+static FailureOr<ConvTiling> chooseConvTilingImpl(
+    ArrayRef<int64_t> bounds, const ConvDims &dims, int64_t bytesIn,
+    int64_t bytesFilter, int64_t bytesOut, int64_t numRows, int64_t numCols,
+    int64_t l1Limit, int64_t bytesEpilogue, bool convUKernel) {
   int64_t N = dims.n ? bounds[*dims.n] : 1;
   int64_t OH = bounds[dims.oh], OW = bounds[dims.ow], OC = bounds[dims.oc];
   int64_t KH = bounds[dims.kh], KW = bounds[dims.kw], IC = bounds[dims.ic];
@@ -1131,6 +1168,8 @@ FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
       for (int64_t ohTile : divisors(OH)) {
         for (int64_t owTile : divisors(OW)) {
           if (ohTile * owTile * ocTile < 2) continue;
+          if (convUKernel && !isConvUKernelTile(owTile, ocTile, kConvUKernelIC))
+            continue;
           if (!cutsAligned(ocCores, ocTile, ohTile, owTile)) continue;
           for (int64_t icTile : divisors(IC)) {
             if ((icTile * bytesIn) % 4 || (icTile * bytesFilter) % 4) continue;
@@ -1140,6 +1179,8 @@ FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
                 !wordAligned(icTile, IC, OC * bytesFilter))
               continue;
             if (icTile % std::min<int64_t>(8, IC)) continue;
+            if (convUKernel && !isConvUKernelTile(owTile, ocTile, icTile))
+              continue;
             int64_t in = alignedCoreBufferBytes(
                 (ohTile + KH - 1) * (owTile + KW - 1) * icTile * bytesIn);
             int64_t filter =

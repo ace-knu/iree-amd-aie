@@ -72,6 +72,28 @@ std::array<uint32_t, 3> getScalarMatmulPackSize();
 bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
                         ArrayRef<Type> elemTypes, bool transposeB = false);
 
+/// Micro-tile of the conv ukernel (uKernels/npu4/peano/conv.cc): it computes
+/// output columns 8 at a time (one mmul's rows), output channels 16 at a time
+/// (two mmuls' columns) and input channels 8 at a time (one mmul's depth).
+constexpr int64_t kConvUKernelOW = 8;
+constexpr int64_t kConvUKernelOC = 16;
+constexpr int64_t kConvUKernelIC = 8;
+
+/// Returns true if a native conv core tile with `ow` output columns, `oc`
+/// output channels and `ic` input channels is whole conv ukernel micro-tiles.
+bool isConvUKernelTile(int64_t ow, int64_t oc, int64_t ic);
+
+/// The output columns, output channels and input channels a native conv
+/// dispatch is padded to for the conv ukernel: `ow`, `oc` and `ic` rounded up
+/// to whole micro-tiles. The ukernel's shape contract is defined here and in
+/// `isConvUKernelTile` only: the Flow phase pads the dispatch to these dims
+/// (`AMDAIEChunkConvDispatches`), so the core tile `chooseConvTiling` picks
+/// can be whole micro-tiles, and `AMDAIELowerToUKernels` lowers that tile.
+struct ConvUKernelDims {
+  int64_t ow, oc, ic;
+};
+ConvUKernelDims getConvUKernelPaddedDims(int64_t ow, int64_t oc, int64_t ic);
+
 /// Returns true if a 2-D matmul with `m` rows takes the GEMV pipeline instead
 /// of pack-peel. Today that is M == 1 only (a vector times a matrix). Pack-peel
 /// zero-pads any M below numRows * instr_m (32 on npu4 bf16) up to it, so
@@ -248,13 +270,16 @@ struct ConvTiling {
 /// channel chunk is a multiple of 8 channels (all of them below 8), so that a
 /// pixel's chunk moves at least 16 contiguous bytes from an NHWC tensor.
 /// A fused elementwise epilogue writing `bytesEpilogue` bytes per output adds
-/// its own double-buffered core tile.
+/// its own double-buffered core tile. With `convUKernel` the core tile is
+/// whole conv ukernel micro-tiles (`isConvUKernelTile`) when any such tiling
+/// fits; otherwise the constraint is dropped and the core runs scalar loops.
 FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
                                        const ConvDims &dims, int64_t bytesIn,
                                        int64_t bytesFilter, int64_t bytesOut,
                                        int64_t numRows, int64_t numCols,
                                        int64_t l1Limit,
-                                       int64_t bytesEpilogue = 0);
+                                       int64_t bytesEpilogue = 0,
+                                       bool convUKernel = false);
 
 /// Loop-dimension structure of a 2-D max pooling `linalg.generic` in a
 /// channels-last-like layout: the output indexing map is the identity over the

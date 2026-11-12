@@ -580,8 +580,12 @@ void addConvPassPipeline(OpPassManager &funcPassManager) {
   // output write-out into its last.
   addPeelAndFusePasses(funcPassManager);
 
-  // Comprehensive bufferization. There is no conv microkernel, so no
-  // LowerToUKernels: the core runs the conv op as scalar loops.
+  // The core conv op becomes a call to the conv ukernel when it is enabled
+  // and the core tile is whole ukernel micro-tiles (the root config picks
+  // such a tile then); otherwise the core runs it as scalar loops.
+  funcPassManager.addPass(createAMDAIELowerToUKernelsPass());
+
+  // Comprehensive bufferization.
   addAMDAIEBufferizePasses(funcPassManager,
                            TilePassPipeline::GeneralCopyPipeline);
   funcPassManager.addPass(createHoistStaticallyBoundAllocationsPass());

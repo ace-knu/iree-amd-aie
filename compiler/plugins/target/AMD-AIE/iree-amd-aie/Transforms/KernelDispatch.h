@@ -59,6 +59,14 @@ constexpr int64_t kMatvecUKernelK = 64;
 bool hasGemvMatvecUKernel(AMDAIEDevice device, DictionaryAttr config,
                           Type lhsElemType, Type rhsElemType, Type outElemType);
 
+/// Returns true if a native conv tile with these element types is lowered to
+/// the conv ukernel on `device` under the ukernel `config` (`ukernels` entry),
+/// given an FHWC filter and a tile of whole micro-tiles (`isConvUKernelTile`).
+/// Shared by `KernelDispatch` and `AMDAIEChunkConvDispatches`, which pads the
+/// dispatch for the ukernel (`getConvUKernelPaddedDims`) when this holds.
+bool hasConvUKernel(AMDAIEDevice device, DictionaryAttr config, Type inElemType,
+                    Type filterElemType, Type outElemType);
+
 /// The GEMV pipeline's K tile with the matvec ukernel, for a K that is a
 /// multiple of `kMatvecUKernelK`: the full `kGemvKTile` when it divides K, else
 /// one ukernel vector. The ukernel's stack at 128 and 192 (1024 and 1088 bytes)
