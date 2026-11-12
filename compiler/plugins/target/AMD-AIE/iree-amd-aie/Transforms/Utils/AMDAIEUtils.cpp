@@ -134,6 +134,10 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
 
 bool isGemvShape(int64_t m, bool transposeB) { return m == 1 && transposeB; }
 
+bool isGemvElementType(Type lhsElemType, Type rhsElemType) {
+  return isa<FloatType>(lhsElemType) && isa<FloatType>(rhsElemType);
+}
+
 bool isUnaryElementwiseEpilogue(Operation *op, Value result) {
   auto genericOp = dyn_cast<linalg::GenericOp>(op);
   return genericOp && linalg::isElementwise(genericOp) &&

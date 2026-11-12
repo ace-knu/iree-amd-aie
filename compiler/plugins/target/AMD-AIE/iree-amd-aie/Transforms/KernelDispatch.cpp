@@ -657,6 +657,10 @@ int64_t getGemvMatvecKPadMultiple(int64_t k) {
 static bool isGemvLike(linalg::LinalgOp linalgOp) {
   if (!is2DMatmulLikeOp(linalgOp) || isa<linalg::BatchMatmulOp>(linalgOp))
     return false;
+  if (!isGemvElementType(
+          getElementTypeOrSelf(linalgOp.getDpsInputOperand(0)->get()),
+          getElementTypeOrSelf(linalgOp.getDpsInputOperand(1)->get())))
+    return false;
   // Any other elementwise consumer, such as one with a second operand (a bias
   // add), is rejected: the GEMV L1 budget and copy staging have no place for
   // it; a constant bias is to be folded into K in Flow instead.

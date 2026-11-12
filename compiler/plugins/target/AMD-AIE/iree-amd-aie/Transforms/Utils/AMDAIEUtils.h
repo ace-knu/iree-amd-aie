@@ -85,6 +85,12 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
 /// on which dispatches are GEMV.
 bool isGemvShape(int64_t m, bool transposeB);
 
+/// Returns true if the GEMV pipeline takes a matmul with these operand element
+/// types: float ones (bf16, f32). It has no vectorized integer path (an i8
+/// matmul fails on a `vector.transpose`), so an integer M == 1 matmul stays
+/// on pack-peel, padded in M. Shared like `isGemvShape`.
+bool isGemvElementType(Type lhsElemType, Type rhsElemType);
+
 /// Returns true if `op` is a unary elementwise epilogue of `result`: a
 /// `linalg.generic` whose only input is `result`, with one init and identity
 /// indexing maps (ReLU, truncf). The GEMV pipeline (`KernelDispatch`) takes a

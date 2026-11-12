@@ -559,6 +559,48 @@ module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
 
 // -----
 
+// An integer M=1 matmul is not taken by the GEMV pipeline (it has no
+// vectorized integer path), so it is padded like any matmul: M 1 -> 32 and
+// N 1000 -> 1024 (num_rows*instrM = 32, num_cols*instrN = 64).
+
+// CHECK-LABEL: func.func @matmul_gemv_i8
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<32x4096xi8>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1024x4096xi8>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<32x1024xi32>>
+// CHECK-LABEL: util.func public @main_gemv_i8
+// CHECK:         flow.dispatch @dispatch_gemv_i8::@matmul_gemv_i8
+// CHECK-SAME:      : (tensor<32x4096xi8>, tensor<1024x4096xi8>) -> tensor<32x1024xi32>
+// CHECK:         flow.dispatch @crop_executable_{{[0-9]+}}::@crop_dispatch_{{[0-9]+}}
+// CHECK-SAME:      : (tensor<32x1024xi32>) -> tensor<1x1000xi32>
+module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_gemv_i8 {
+    flow.executable.export public @matmul_gemv_i8 workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @matmul_gemv_i8(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x4096xi8>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1000x4096xi8>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x1000xi32>>) {
+        %cst = arith.constant 0 : i32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [1, 4096], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x4096xi8>> -> tensor<1x4096xi8>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [1000, 4096], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1000x4096xi8>> -> tensor<1000x4096xi8>
+        %2 = tensor.empty() : tensor<1x1000xi32>
+        %3 = linalg.fill ins(%cst : i32) outs(%2 : tensor<1x1000xi32>) -> tensor<1x1000xi32>
+        %4 = linalg.matmul indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>] ins(%0, %1 : tensor<1x4096xi8>, tensor<1000x4096xi8>) outs(%3 : tensor<1x1000xi32>) -> tensor<1x1000xi32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0], sizes = [1, 1000], strides = [1, 1] : tensor<1x1000xi32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x1000xi32>>
+        return
+      }
+    }
+  }
+  util.func public @main_gemv_i8(%arg0: tensor<1x4096xi8>, %arg1: tensor<1000x4096xi8>) -> tensor<1x1000xi32> {
+    %0 = flow.dispatch @dispatch_gemv_i8::@matmul_gemv_i8(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<1x4096xi8>, tensor<1000x4096xi8>) -> tensor<1x1000xi32>
+    util.return %0 : tensor<1x1000xi32>
+  }
+}
+
+// -----
+
 // A GEMV-like matmul still gets its K padded (K=100 -> 128, multiple of 32): the
 // GEMV pipeline takes any K, but a 32-aligned K keeps the DMA runs long. K is a
 // reduction dim, so both operands grow along it; N=1000 is padded to 1024 for
