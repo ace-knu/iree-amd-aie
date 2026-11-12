@@ -7,9 +7,8 @@
 // Flow-phase passes that pad NPU dispatches at the dispatch boundary:
 // AMDAIEPadContractionDispatches (contractions to tile multiples) and
 // AMDAIEPadPoolingDispatches (max pooling OH), the latter at the bottom of this
-// file. They share the host crop dispatch builder below; the helpers they share
-// with AMDAIEFoldBiasIntoContractionDispatches are in
-// AMDAIEDispatchRewriteUtils.h.
+// file. The helpers they share with the other Flow-phase dispatch passes (the
+// host crop dispatch among them) are in AMDAIEDispatchRewriteUtils.h.
 //
 // --- AMDAIEPadContractionDispatches ---
 // Pads the operands of NPU contraction dispatches up to the target's pack-peel
@@ -247,75 +246,6 @@ static void growOutputStore(IRRewriter &rewriter, MatmulInfo &info,
       info.store.getLoc(), result, info.outArg,
       /*targetDynamicDims=*/ValueRange{});
   rewriter.eraseOp(info.store);
-}
-
-/// Creates a `flow.executable` + `flow.dispatch` that crops `v` down to
-/// `dstShape` (low corner via `tensor.extract_slice`), placed on `hostAffinity`.
-/// Returns the cropped value, or `v` unchanged if `dstShape` already matches.
-/// This mirrors `createPaddingDispatch`: a dispatch (unlike `flow.tensor.slice`,
-/// which only copies contiguous outer-dim sub-ranges) performs the strided
-/// extraction required to crop an inner dimension, so both M (outer) and N
-/// (inner) output dims are handled uniformly. `counter` uniquifies the symbol
-/// names.
-static Value createCropDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
-                                ArrayRef<int64_t> dstShape,
-                                IREE::HAL::DeviceAffinityAttr hostAffinity,
-                                int &counter) {
-  Location loc = v.getLoc();
-  auto srcType = cast<RankedTensorType>(v.getType());
-  if (dstShape == srcType.getShape()) return v;
-  auto dstType = RankedTensorType::get(dstShape, srcType.getElementType());
-  auto inBinding = IREE::TensorExt::DispatchTensorType::get(
-      IREE::TensorExt::TensorAccess::ReadOnly, srcType);
-  auto outBinding = IREE::TensorExt::DispatchTensorType::get(
-      IREE::TensorExt::TensorAccess::WriteOnly, dstType);
-  std::string idx = std::to_string(counter++);
-
-  // Worker func: load the full padded input, extract the low-corner slice,
-  // store.
-  auto funcOp = func::FuncOp::create(
-      loc, "crop_dispatch_" + idx,
-      rewriter.getFunctionType({inBinding, outBinding}, {}));
-  funcOp.setPublic();
-  Block *entry = funcOp.addEntryBlock();
-  OpBuilder fb = OpBuilder::atBlockBegin(entry);
-  Value loaded = fb.create<IREE::TensorExt::DispatchTensorLoadOp>(
-      loc, srcType, entry->getArgument(0), /*sourceDynamicDims=*/ValueRange{});
-  SmallVector<OpFoldResult> offsets(dstShape.size(), rewriter.getIndexAttr(0));
-  SmallVector<OpFoldResult> sizes;
-  SmallVector<OpFoldResult> strides(dstShape.size(), rewriter.getIndexAttr(1));
-  for (int64_t s : dstShape) sizes.push_back(rewriter.getIndexAttr(s));
-  Value cropped = fb.create<tensor::ExtractSliceOp>(loc, dstType, loaded,
-                                                    offsets, sizes, strides);
-  fb.create<IREE::TensorExt::DispatchTensorStoreOp>(
-      loc, cropped, entry->getArgument(1), /*targetDynamicDims=*/ValueRange{});
-  fb.create<func::ReturnOp>(loc);
-
-  // Executable wrapping the func, with a default workgroup-count region.
-  OpBuilder mb(&module.getBody()->back());
-  auto exeOp =
-      IREE::Flow::ExecutableOp::create(mb, loc, "crop_executable_" + idx);
-  exeOp.setPrivate();
-  OpBuilder exeBuilder = OpBuilder::atBlockBegin(&exeOp.getBlock());
-  auto innerModule = mlir::ModuleOp::create(exeBuilder, loc);
-  innerModule.push_back(funcOp);
-  OpBuilder exportBuilder(exeOp.getBody());
-  auto exportOp = IREE::Flow::ExecutableExportOp::create(
-      exportBuilder, loc, funcOp.getName(), SymbolRefAttr::get(funcOp));
-  Block *wcBlock = &exportOp.getWorkgroupCount().emplaceBlock();
-  OpBuilder wb = OpBuilder::atBlockBegin(wcBlock);
-  Type indexTy = wb.getIndexType();
-  auto countOp = wb.create<IREE::TensorExt::DispatchWorkgroupCountFromSliceOp>(
-      loc, TypeRange{indexTy, indexTy, indexTy}, /*ordinal_operands=*/ValueRange{});
-  wb.create<IREE::Flow::ReturnOp>(loc, countOp.getResults());
-
-  // Host dispatch, pinned to the host device.
-  auto dispatchOp = IREE::Flow::DispatchOp::create(
-      rewriter, loc, exportOp, /*workload=*/ValueRange{}, TypeRange{dstType},
-      /*result_dims=*/ValueRange{}, /*arguments=*/ValueRange{v},
-      /*argument_dims=*/ValueRange{}, /*tied_operands=*/ArrayAttr{});
-  dispatchOp->setAttr("stream.affinity", hostAffinity);
-  return dispatchOp.getResult(0);
 }
 
 /// Returns `attr` zero-padded at the high end of each dim to `dstShape`. Null

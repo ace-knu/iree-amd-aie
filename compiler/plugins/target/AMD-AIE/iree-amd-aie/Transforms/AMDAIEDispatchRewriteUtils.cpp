@@ -9,6 +9,7 @@
 #include "iree-amd-aie/Transforms/Utils/AMDAIEDevicePlacementUtils.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtTypes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
 
 namespace mlir::iree_compiler::AMDAIE {
@@ -208,6 +209,53 @@ Value createPaddingDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
   SmallVector<int64_t> offsets(dstShape.size(), 0);
   return createCopyIntoDispatch(rewriter, module, v, splatOp.getResult(),
                                 offsets, hostAffinity, "pad", counter);
+}
+
+Value createCropDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
+                         ArrayRef<int64_t> dstShape,
+                         IREE::HAL::DeviceAffinityAttr hostAffinity,
+                         int &counter) {
+  Location loc = v.getLoc();
+  auto srcType = cast<RankedTensorType>(v.getType());
+  if (dstShape == srcType.getShape()) return v;
+  auto dstType = RankedTensorType::get(dstShape, srcType.getElementType());
+  auto inBinding = IREE::TensorExt::DispatchTensorType::get(
+      IREE::TensorExt::TensorAccess::ReadOnly, srcType);
+  auto outBinding = IREE::TensorExt::DispatchTensorType::get(
+      IREE::TensorExt::TensorAccess::WriteOnly, dstType);
+  std::string idx = std::to_string(counter++);
+
+  // Worker func: load the full padded input, extract the low-corner slice,
+  // store.
+  auto funcOp = func::FuncOp::create(
+      loc, "crop_dispatch_" + idx,
+      rewriter.getFunctionType({inBinding, outBinding}, {}));
+  funcOp.setPublic();
+  Block *entry = funcOp.addEntryBlock();
+  OpBuilder fb = OpBuilder::atBlockBegin(entry);
+  Value loaded = IREE::TensorExt::DispatchTensorLoadOp::create(
+      fb, loc, srcType, entry->getArgument(0),
+      /*sourceDynamicDims=*/ValueRange{});
+  SmallVector<OpFoldResult> offsets(dstShape.size(), fb.getIndexAttr(0));
+  SmallVector<OpFoldResult> sizes;
+  SmallVector<OpFoldResult> strides(dstShape.size(), fb.getIndexAttr(1));
+  for (int64_t s : dstShape) sizes.push_back(fb.getIndexAttr(s));
+  Value cropped = tensor::ExtractSliceOp::create(fb, loc, dstType, loaded,
+                                                 offsets, sizes, strides);
+  IREE::TensorExt::DispatchTensorStoreOp::create(
+      fb, loc, cropped, entry->getArgument(1),
+      /*targetDynamicDims=*/ValueRange{});
+  func::ReturnOp::create(fb, loc);
+  IREE::Flow::ExecutableExportOp exportOp =
+      createExecutable(module, funcOp, "crop_executable_" + idx);
+
+  // Host dispatch, pinned to the host device.
+  auto dispatchOp = IREE::Flow::DispatchOp::create(
+      rewriter, loc, exportOp, /*workload=*/ValueRange{}, TypeRange{dstType},
+      /*result_dims=*/ValueRange{}, /*arguments=*/ValueRange{v},
+      /*argument_dims=*/ValueRange{}, /*tied_operands=*/ArrayAttr{});
+  dispatchOp->setAttr("stream.affinity", hostAffinity);
+  return dispatchOp.getResult(0);
 }
 
 Value createInsertDispatch(IRRewriter &rewriter, ModuleOp module, Value v,

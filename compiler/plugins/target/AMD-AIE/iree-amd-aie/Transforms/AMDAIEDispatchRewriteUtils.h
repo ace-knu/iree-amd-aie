@@ -89,6 +89,18 @@ Value createPaddingDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
                             IREE::HAL::DeviceAffinityAttr hostAffinity,
                             int &counter, TypedAttr padValue = nullptr);
 
+/// Creates a `flow.executable` + `flow.dispatch` that crops `v` down to
+/// `dstShape` (low corner via `tensor.extract_slice`), placed on `hostAffinity`.
+/// Returns the cropped value, or `v` unchanged if `dstShape` already matches.
+/// This mirrors `createPaddingDispatch`: a dispatch (unlike `flow.tensor.slice`,
+/// which only copies contiguous outer-dim sub-ranges) performs the strided
+/// extraction required to crop an inner dimension. `counter` uniquifies the
+/// symbol names.
+Value createCropDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
+                         ArrayRef<int64_t> dstShape,
+                         IREE::HAL::DeviceAffinityAttr hostAffinity,
+                         int &counter);
+
 /// Creates a host dispatch (`insert_executable_<i>`) that copies `v` into
 /// `dest` at `offsets`, tied to `dest`, the form `createPaddingDispatch` gives
 /// its copy into the splat. Returns the updated `dest`.
