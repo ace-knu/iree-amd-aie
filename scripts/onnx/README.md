@@ -57,9 +57,15 @@ reference) list the devices used without `--devices`.
 | `dispatch` | how ops are grouped into dispatches |
 | `vector` | user options `--ukernel {none,all}`, `--vectorize {off,on}` |
 | `numeric` | user option `--numeric {f32,bf16}`: what f32 contraction inputs become |
-| `placement` | user option `--pool {cpu,accel}`: whether max pooling runs on the CPU or on the accelerators |
+| `placement` | user options `--root {contraction,off}`: root placement, and `--pool {cpu,accel}`: whether max pooling runs on the CPU or on the accelerators |
 
-Defaults: `--ukernel all --vectorize off --numeric f32 --pool cpu`. `--pool accel`
+Defaults: `--ukernel all --vectorize off --numeric f32 --root contraction
+--pool cpu`. `--root contraction` places each contraction that has a matmul
+instruction on the NPU before dispatch formation and keeps everything else on
+the CPU; the NPU dispatch then takes the elementwise ops around it that the NPU
+can run (within the core's two input channels). `--root off` places after
+dispatch formation, every contraction/conv dispatch on the accelerators.
+`--pool accel` needs `--root off`. `--pool accel`
 places each pooling dispatch like a contraction, round-robin over the
 accelerators in `--devices` order (with CPU + NPU, all go to the NPU). It works
 but is slower on VGG (CPU + NPU bf16 2.04 s instead of 1.71 s): each pooling
@@ -113,6 +119,9 @@ vgg16-12: compile 102.7 s | run 2.28 s (median of 3) | corr 0.99997, maxabs 0.03
 - **compile**: iree-compile time.
 - **run**: iree-run-module wall time (module load + execution), the median of
   `--runs` (3) runs after `--warmup` (1).
+- **exec** (with `--benchmark N`): execution time without the module load,
+  the median of N repetitions of iree-benchmark-module. Use it to compare
+  performance: for large models the load is most of the run time.
 - **accuracy**: against the same model compiled with the same options for
   `reference_device` with `--numeric f32`. Top-1 is shown for logits (`[N]` or
   `[1, N]`). The reference is cached under `build/onnx/ref/`.

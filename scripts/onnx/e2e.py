@@ -26,7 +26,7 @@ def main():
                                                     selected)
     compile_.compile_model(args.onnx, args.devices, selected, outdir, args.extra_flags)
     config, result, report = run.run_model(outdir, args.inputs, args.runs, args.warmup,
-                                           args.verbose)
+                                           args.verbose, args.benchmark)
     run.print_summary(config, result, args.runs, report)
 
 

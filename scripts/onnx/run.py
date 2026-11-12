@@ -18,6 +18,10 @@ under $ONNX_OUT/ref/ (build/onnx/ref/), its outputs per input set.
 Run time: wall time of iree-run-module (module load + execution), the median
 of --runs runs after --warmup runs. Writes result.json next to config.json.
 
+--benchmark N: also the execution time without the module load, the median of
+N repetitions of iree-benchmark-module (one load, then repeated calls). Use it
+to compare performance: for large models the load is most of the wall time.
+
 --verbose: one more run with the console-tracing iree-run-module of
 build-trace/, then per-dispatch times (see dispatch_times.py). It fails when
 that tool is missing or older than the main one, so the traced runtime does
@@ -28,6 +32,8 @@ image has no traced runtime, so --verbose works only in the dev container.
 import argparse
 import hashlib
 import json
+import re
+import subprocess
 import statistics
 import sys
 from pathlib import Path
@@ -51,6 +57,9 @@ def add_run_args(ap):
                          "default: fixed-seed random inputs")
     ap.add_argument("--runs", type=int, default=3, help="timed runs (default: 3)")
     ap.add_argument("--warmup", type=int, default=1, help="untimed runs before (default: 1)")
+    ap.add_argument("--benchmark", type=int, default=0, metavar="N",
+                    help="also time N repetitions with iree-benchmark-module "
+                         "(execution without the module load); default: off")
     ap.add_argument("--verbose", action="store_true",
                     help="also print per-dispatch times from a traced run")
 
@@ -91,6 +100,19 @@ def run_module(vmfb, function, run_flags, inputs, outputs, log, tools=TOOLS):
         [str(tools / "iree-run-module"), *run_flags, f"--module={vmfb}",
          f"--function={function}", *[f"--input=@{p}" for p in inputs],
          *[f"--output=@{p}" for p in outputs]], log)
+
+
+def benchmark_module(vmfb, function, run_flags, inputs, repetitions, log):
+    """Returns the median execution time in ms of `repetitions` repetitions of
+    iree-benchmark-module (the module is loaded once)."""
+    compile_.run_step(
+        [str(TOOLS / "iree-benchmark-module"), *run_flags, f"--module={vmfb}",
+         f"--function={function}", *[f"--input=@{p}" for p in inputs],
+         f"--benchmark_repetitions={repetitions}"], log)
+    m = re.search(r"_median\s+([\d.]+) ms", log.read_text())
+    if not m:
+        sys.exit(f"no median in {log}")
+    return float(m[1])
 
 
 def reference_outputs(config, mlir, inputs, num_outputs):
@@ -155,7 +177,7 @@ def format_metrics(m):
     return ", ".join(s)
 
 
-def run_model(outdir, inputs, runs, warmup, verbose=False):
+def run_model(outdir, inputs, runs, warmup, verbose=False, benchmark=0):
     """Runs and checks the module in `outdir`; returns the result dict written
     to outdir/result.json, plus the per-dispatch report when `verbose`."""
     config = json.loads((outdir / "config.json").read_text())
@@ -180,6 +202,11 @@ def run_model(outdir, inputs, runs, warmup, verbose=False):
         "inputs": [str(p) for p in inputs],
         "accuracy": [compare(o, r) for o, r in zip(outputs, refs)],
     }
+    if benchmark:
+        result["benchmark_ms"] = benchmark_module(vmfb, config["function"], run_flags,
+                                                  inputs, benchmark,
+                                                  outdir / "benchmark.log")
+        result["benchmark_repetitions"] = benchmark
     (outdir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     report = trace_run(config, vmfb, inputs, outdir) if verbose else None
     return config, result, report
@@ -189,7 +216,9 @@ def print_summary(config, result, runs, report=None):
     accuracy = " | ".join(format_metrics(m) for m in result["accuracy"])
     print(f"{config['model']}: compile {config['compile_s']:.1f} s"
           f" | run {result['run_s']:.2f} s (median of {runs})"
-          f" | {accuracy}")
+          + (f" | exec {result['benchmark_ms']:.1f} ms (median of"
+             f" {result['benchmark_repetitions']})" if "benchmark_ms" in result else "")
+          + f" | {accuracy}")
     if report:
         print(report)
 
@@ -201,7 +230,7 @@ def main():
     add_run_args(ap)
     args = ap.parse_args()
     config, result, report = run_model(args.dir, args.inputs, args.runs, args.warmup,
-                                       args.verbose)
+                                       args.verbose, args.benchmark)
     print_summary(config, result, args.runs, report)
 
 

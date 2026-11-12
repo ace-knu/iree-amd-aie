@@ -24,6 +24,9 @@ DEVICES = {
             "--iree-hal-target-device={symbol}=amdxdna",
             "--iree-amdaie-target-device=npu4",
             f"--iree-amd-aie-peano-install-dir={PEANO_INSTALL_DIR}",
+            # Core stack: 1 KB (the default) is too small for a contraction
+            # whose epilogue calls helpers (GELU, two requantizations).
+            "--iree-amdaie-stack-size=2048",
         ],
         "run": [
             "--device=amdxdna",
@@ -64,6 +67,9 @@ OPTIONS = {
             "--iree-preprocessing-pass-pipeline="
             "builtin.module(iree-preprocessing-convert-conv-to-channels-last)",
             "--iree-global-opt-use-im2col-for-convs",
+            # Fold a transpose into the consumer contraction's indexing map
+            # (upstream -O3 default) instead of into the producer's store.
+            "--iree-opt-aggressively-propagate-transposes",
             # NHWC max pooling, like the convs, so the transposes around each
             # pool cancel (an NCHW pool on the CPU reads through one).
             "--iree-amdaie-pooling-channels-last",
@@ -108,6 +114,28 @@ OPTIONS = {
     # round-robin on the accelerators. On an accelerator each pooling is its own
     # dispatch, which costs more than the pooling itself on the CPU.
     "placement": {
+        # User choice: root placement. `contraction`: before dispatch
+        # formation, a contraction with a matmul instruction on the NPU is
+        # placed there (the rest stays on the CPU), and its dispatch takes the
+        # elementwise ops the NPU can run. `off`: dispatches with a
+        # contraction/conv go to the accelerators after dispatch formation.
+        "root": {
+            "contraction": [
+                "--iree-amdaie-root-placement=contraction",
+                "--iree-amdaie-root-placement-npu-fusion=elementwise",
+                # A bias in a contraction's accumulator (an im2col conv)
+                # becomes an elementwise add, which the root K-fold folds
+                # into K. The Flow-phase fold of `off` takes named matmuls
+                # only, and root placement leaves generic contractions.
+                "--iree-global-opt-detach-elementwise-through-reshape",
+                # A reshape of parallel dims between a contraction and its
+                # epilogue moves through the contraction, so they share one
+                # dispatch. It turns named matmuls into generics, which the
+                # Flow-phase fold of `off` does not take, so only here.
+                "--iree-dispatch-creation-parallel-dim-reshape-movement",
+            ],
+            "off": [],
+        },
         "pool": {
             "cpu": [],
             "accel": [
@@ -123,6 +151,7 @@ DEFAULTS = {
     "vectorize": "off",
     "numeric": "f32",
     "pool": "cpu",
+    "root": "contraction",
 }
 
 
@@ -143,6 +172,9 @@ def check(selected, devices):
         return "--numeric bf16 is not supported with a vulkan device; use f32"
     if selected.get("pool") == "accel" and devices == ["local-host"]:
         return "--pool accel needs an accelerator device"
+    # Root placement puts only contractions on the NPU.
+    if selected.get("pool") == "accel" and selected.get("root") != "off":
+        return "--pool accel needs --root off"
     return None
 
 
