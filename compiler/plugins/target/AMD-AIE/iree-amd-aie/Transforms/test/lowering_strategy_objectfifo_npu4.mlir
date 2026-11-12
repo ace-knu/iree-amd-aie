@@ -45,14 +45,12 @@ module {
 
 // -----
 
-// With ukernels on 4x8 cores the per-core tile must hold an even number of
-// 8x8x8 instructions in M and N. The only factor of M=3136 that is a multiple
-// of 4*16=64 and within the L0 bound (4 x L1 tile 56 = 224) is 64, so the
-// per-core M tile is 16. Without ukernels it is 56 = 7 instructions, which the
-// ukernels cannot process.
+// The npu4 matmul ukernels take any number of 8x8x8 instruction blocks per
+// core, so with ukernels on 4x8 cores the M/N tiles are the same as without:
+// the per-core M tile is 56 = 7 instructions.
 
-// UKERNEL{LITERAL}: #config = #iree_codegen.lowering_config<tile_sizes = [[64, 256, 0], [0, 0, 1], [1, 1, 0]]>
-// UKERNEL:          #packingConfig = #amdaie.packing_config<packing_config = [{packedSizes = [16, 32, 128]
+// UKERNEL{LITERAL}: #config = #iree_codegen.lowering_config<tile_sizes = [[224, 256, 0], [0, 0, 1], [1, 1, 0]]>
+// UKERNEL:          #packingConfig = #amdaie.packing_config<packing_config = [{packedSizes = [56, 32, 128]
 
 // With only the zero fill ukernel enabled the matmul is not lowered to a
 // ukernel, so it keeps the tiling without ukernels.

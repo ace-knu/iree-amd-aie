@@ -13,6 +13,9 @@
 //   (upstream's B_COL_MAJ order, untransposed tiles), and [k][n] holding n x k
 //   tiles with one (upstream's row-major order, transposed tiles).
 // The entry points take the (pointer, offset) operands of a ukernel call.
+// A core tile with an even number of blocks in both M and N takes the 2x2
+// kernel; any other tile takes a 1x1 kernel (below), which computes one C tile
+// at a time over the same layouts.
 
 #include <stdint.h>
 #include <type_traits>
@@ -169,6 +172,51 @@ static inline void matmul_vectorized_2x2_mmul(const T_in *__restrict pA,
     aie::set_rounding(saved_rounding);
 }
 
+// One C tile at a time: for a tile with an odd number of blocks in M or N,
+// which the 2x2 kernel would read and write past. Same layouts and rounding
+// mode as `matmul_vectorized_2x2_mmul`.
+template <typename T_in, typename T_out, unsigned rowA, unsigned colA,
+          unsigned colB, unsigned r, unsigned s, unsigned t, bool TransposeB>
+static inline void matmul_vectorized_1x1_mmul(const T_in *__restrict pA,
+                                              const T_in *__restrict pB,
+                                              T_out *__restrict pC) {
+
+  using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
+
+  constexpr bool emulated_bf16 = std::is_same_v<T_in, bfloat16>;
+  aie::rounding_mode saved_rounding = aie::rounding_mode::floor;
+  if constexpr (emulated_bf16)
+    saved_rounding = aie::swap_rounding(aie::rounding_mode::conv_even);
+
+  for (unsigned z = 0; z < rowA; ++z) {
+    for (unsigned j = 0; j < colB; ++j) {
+      T_out *__restrict pC1 = pC + (j * rowA + z) * MMUL::size_C;
+      const T_in *__restrict pA1 = pA + z * MMUL::size_A;
+      const T_in *__restrict pB1 =
+          TransposeB ? pB + j * MMUL::size_B : pB + j * colA * MMUL::size_B;
+
+      MMUL C00(aie::load_v<MMUL::size_C>(pC1));
+      for (unsigned i = 0; i < colA; ++i) {
+        aie::vector<T_in, MMUL::size_A> A0 = aie::load_v<MMUL::size_A>(pA1);
+        pA1 += rowA * MMUL::size_A;
+        aie::vector<T_in, MMUL::size_B> B0;
+        if constexpr (TransposeB) {
+          B0 = aie::transpose(aie::load_v<MMUL::size_B>(pB1), t, s);
+          pB1 += MMUL::size_B * colB;
+        } else {
+          B0 = aie::load_v<MMUL::size_B>(pB1);
+          pB1 += MMUL::size_B;
+        }
+        C00.mac(A0, B0);
+      }
+      aie::store_v(pC1, C00.template to_vector<T_out>());
+    }
+  }
+
+  if constexpr (emulated_bf16)
+    aie::set_rounding(saved_rounding);
+}
+
 template <unsigned m, unsigned k, unsigned n, bool TransposeB>
 static inline void matmul_vectorized_8x8x8_i8_i8_i32(const int8 *__restrict pA,
                                                      const int8 *__restrict pB,
@@ -177,9 +225,13 @@ static inline void matmul_vectorized_8x8x8_i8_i8_i32(const int8 *__restrict pA,
   constexpr int s = 8;
   constexpr int t = 8;
 
-  static_assert(m % (2 * r) == 0);
+  static_assert(m % r == 0);
   static_assert(k % s == 0);
-  static_assert(n % (2 * t) == 0);
+  static_assert(n % t == 0);
+
+  if constexpr (m / r % 2 != 0 || n / t % 2 != 0)
+    return matmul_vectorized_1x1_mmul<int8, int32, (m / r), (k / s), (n / t),
+                                      r, s, t, TransposeB>(pA, pB, pC);
 
   // Upstream unrolls K below K = 416, but the unrolled reduction spills 16
   // bytes of stack per unit of K (1472 bytes at K = 128) past the 1024-byte
@@ -204,9 +256,13 @@ matmul_vectorized_8x8x8_bf16_bf16_f32(const bfloat16 *__restrict pA,
   constexpr int s = 8;
   constexpr int t = 8;
 
-  static_assert(m % (2 * r) == 0);
+  static_assert(m % r == 0);
   static_assert(k % s == 0);
-  static_assert(n % (2 * t) == 0);
+  static_assert(n % t == 0);
+
+  if constexpr (m / r % 2 != 0 || n / t % 2 != 0)
+    return matmul_vectorized_1x1_mmul<bfloat16, float, (m / r), (k / s),
+                                      (n / t), r, s, t, TransposeB>(pA, pB, pC);
 
   return matmul_vectorized_2x2_mmul<bfloat16, float, (m / r), (k / s),
                                     (n / t), r, s, t, TransposeB>(pA, pB, pC);

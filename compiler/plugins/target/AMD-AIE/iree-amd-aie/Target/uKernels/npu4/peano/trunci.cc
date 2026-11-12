@@ -9,8 +9,9 @@
 template <int M, int N, int r, int u>
 void trunci_vectorized(v32int32 *__restrict in, int64_t offsetIn, int64_t shift,
                        v32int8 *__restrict out, int64_t offsetOut) {
-  static_assert(M * N / r / u > 0);
-  AIE_LOOP_UNROLL(M * N / r / u)
+  // Any whole number of vectors: a core tile can be a single 8x8 block.
+  static_assert(M * N / r > 0 && M * N % r == 0);
+  AIE_LOOP_UNROLL(M * N / r / u > 0 ? M * N / r / u : 1)
   for (unsigned i = 0; i < M * N / r; i++) {
     out[offsetOut + i] = ssrs((v32acc32)in[offsetIn + i], shift, 0);
   }

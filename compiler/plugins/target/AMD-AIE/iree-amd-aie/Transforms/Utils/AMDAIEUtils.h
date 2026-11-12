@@ -134,6 +134,14 @@ PoolColumnsPolicy getConfigPoolColumnsPolicy(
     IREE::HAL::ExecutableTargetAttr targetAttr);
 llvm::StringRef stringifyPoolColumnsPolicy(PoolColumnsPolicy policy);
 
+/// Returns the number of vector instructions the matmul ukernel of `device`
+/// processes per step in each of M and N, so the per-core tile must hold a
+/// multiple of it in both (`KernelDispatch`, the padding pass and
+/// `AMDAIELowerToUKernels` follow it). The npu4 peano templates take any
+/// number (a 2x2 kernel for an even count, a 1x1 one otherwise). Other devices
+/// keep the previous assumption of 2 (2x2 unrolled kernels).
+int64_t getMatmulUKernelBlockMultiple(AMDAIEDevice device);
+
 /// Utility to retrieve a constant index from an OpFoldResult.
 int64_t getConstantIndexOrAssert(OpFoldResult ofr);
 

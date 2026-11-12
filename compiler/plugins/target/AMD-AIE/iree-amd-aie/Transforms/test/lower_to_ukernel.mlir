@@ -491,8 +491,8 @@ func.func @trunci(%arg0 : tensor<16x16x4x4xi16>) -> tensor<16x16x4x4xi8> attribu
 
 // -----
 
-// A tile with an odd number of vector instructions in M (56 = 7 x 8) is not
-// lowered: the ukernels process 2x2 instructions per step.
+// A tile with an odd number of vector instructions in M (56 = 7 x 8): the npu4
+// ukernels take it (with their 1x1 kernel).
 func.func @generic_matmul_bf16bf16f32_odd_m(%arg0 : tensor<4x7x8x8xbf16>, %arg1 : tensor<4x4x8x8xbf16>,
     %arg2 : tensor<4x7x8x8xf32>) -> tensor<4x7x8x8xf32> attributes {
   hal.executable.target = #hal.executable.target<"amd-aie", "amdaie-xclbin-fb", {target_device = "npu4", ukernels = "all"}>
@@ -515,6 +515,35 @@ func.func @generic_matmul_bf16bf16f32_odd_m(%arg0 : tensor<4x7x8x8xbf16>, %arg1 
   return %0 : tensor<4x7x8x8xf32>
 }
 //      CHECK: func @generic_matmul_bf16bf16f32_odd_m
+//  CHECK-NOT:  linalg.generic
+//      CHECK:  iree_codegen.ukernel.generic "matmul_bf16_bf16_f32_56x32x32_8x8x8"
+
+// -----
+
+// The ukernels of other devices are unrolled 2x2 and keep needing an even
+// number of vector instructions in M and N.
+func.func @generic_matmul_bf16bf16f32_odd_m_npu1(%arg0 : tensor<4x7x8x8xbf16>, %arg1 : tensor<4x4x8x8xbf16>,
+    %arg2 : tensor<4x7x8x8xf32>) -> tensor<4x7x8x8xf32> attributes {
+  hal.executable.target = #hal.executable.target<"amd-aie", "amdaie-xclbin-fb", {target_device = "npu1_4col", ukernels = "all"}>
+} {
+  %0 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d2, d0, d3, d5)>,
+                                        affine_map<(d0, d1, d2, d3, d4, d5) -> (d1, d2, d5, d4)>,
+                                        affine_map<(d0, d1, d2, d3, d4, d5) -> (d1, d0, d3, d4)>],
+                       iterator_types = ["parallel", "parallel", "reduction",
+                                         "parallel", "parallel", "reduction"]
+                      } ins(%arg0, %arg1 : tensor<4x7x8x8xbf16>, tensor<4x4x8x8xbf16>)
+                        outs(%arg2 : tensor<4x7x8x8xf32>)
+      {
+        ^bb0(%in: bf16, %in_9: bf16, %out: f32):
+          %1 = arith.extf %in : bf16 to f32
+          %2 = arith.extf %in_9 : bf16 to f32
+          %3 = arith.mulf %1, %2 : f32
+          %4 = arith.addf %out, %3 : f32
+          linalg.yield %4 : f32
+      } -> tensor<4x7x8x8xf32>
+  return %0 : tensor<4x7x8x8xf32>
+}
+//      CHECK: func @generic_matmul_bf16bf16f32_odd_m_npu1
 //      CHECK:  linalg.generic
 //  CHECK-NOT:  iree_codegen.ukernel.generic
 
@@ -584,3 +613,70 @@ module {
 // CHECK-LABEL: func @fill_3d(
 //       CHECK:   linalg.fill
 //   CHECK-NOT:   iree_codegen.ukernel.generic
+
+// -----
+
+// A batch matmul (here with a transposed B) tiled to one batch per core: the
+// packed operands carry a leading unit batch dimension in front of the core
+// tile, which the ukernel computes as a matmul.
+#map_a = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9) -> (d0, d1, d3, d6, d4, d7, d9)>
+#map_b = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9) -> (d0, d2, d3, d6, d5, d8, d9)>
+#map_c = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9) -> (d0, d2, d1, d5, d4, d7, d8)>
+func.func @generic_batch_matmul_transpose_b_bf16bf16f32(%arg0: tensor<1x1x1x8x2x8x8xbf16>, %arg1: tensor<1x1x1x8x2x8x8xbf16>,
+    %arg2: tensor<1x1x1x2x2x8x8xf32>) -> tensor<1x1x1x2x2x8x8xf32> attributes {
+  hal.executable.target = #hal.executable.target<"amd-aie", "amdaie-xclbin-fb", {target_device = "npu4", ukernels = "all"}>
+} {
+  %0 = linalg.generic {indexing_maps = [#map_a, #map_b, #map_c],
+                       iterator_types = ["parallel", "parallel", "parallel", "reduction",
+                                         "parallel", "parallel", "reduction",
+                                         "parallel", "parallel", "reduction"]
+                      } ins(%arg0, %arg1 : tensor<1x1x1x8x2x8x8xbf16>, tensor<1x1x1x8x2x8x8xbf16>)
+                        outs(%arg2 : tensor<1x1x1x2x2x8x8xf32>) {
+  ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+    %1 = arith.extf %in : bf16 to f32
+    %2 = arith.extf %in_0 : bf16 to f32
+    %3 = arith.mulf %1, %2 : f32
+    %4 = arith.addf %out, %3 : f32
+    linalg.yield %4 : f32
+  } -> tensor<1x1x1x2x2x8x8xf32>
+  return %0 : tensor<1x1x1x2x2x8x8xf32>
+}
+//      CHECK: func @generic_batch_matmul_transpose_b_bf16bf16f32(
+// CHECK-SAME:     %[[ARG0:[a-zA-Z0-9]+]]: tensor<1x1x1x8x2x8x8xbf16>
+// CHECK-SAME:     %[[ARG1:[a-zA-Z0-9]+]]: tensor<1x1x1x8x2x8x8xbf16>
+// CHECK-SAME:     %[[ARG2:[a-zA-Z0-9]+]]: tensor<1x1x1x2x2x8x8xf32>)
+//  CHECK-NOT:   linalg.generic
+//      CHECK:   %[[MICRO_KERNEL:.+]] = iree_codegen.ukernel.generic "matmul_tb_bf16_bf16_f32_16x16x64_8x8x8"
+// CHECK-SAME:       ins(%[[ARG0]], %[[ARG1]] :
+// CHECK-SAME:       outs(%[[ARG2]] :
+//      CHECK:   return %[[MICRO_KERNEL]]
+
+// -----
+
+// Two batches in one core tile are not lowered: the ukernel computes a single
+// matmul tile.
+#map_a = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9) -> (d0, d1, d3, d6, d4, d7, d9)>
+#map_b = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9) -> (d0, d2, d3, d6, d5, d8, d9)>
+#map_c = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9) -> (d0, d2, d1, d5, d4, d7, d8)>
+func.func @generic_batch_matmul_two_batches(%arg0: tensor<2x1x1x8x2x8x8xbf16>, %arg1: tensor<2x1x1x8x2x8x8xbf16>,
+    %arg2: tensor<2x1x1x2x2x8x8xf32>) -> tensor<2x1x1x2x2x8x8xf32> attributes {
+  hal.executable.target = #hal.executable.target<"amd-aie", "amdaie-xclbin-fb", {target_device = "npu4", ukernels = "all"}>
+} {
+  %0 = linalg.generic {indexing_maps = [#map_a, #map_b, #map_c],
+                       iterator_types = ["parallel", "parallel", "parallel", "reduction",
+                                         "parallel", "parallel", "reduction",
+                                         "parallel", "parallel", "reduction"]
+                      } ins(%arg0, %arg1 : tensor<2x1x1x8x2x8x8xbf16>, tensor<2x1x1x8x2x8x8xbf16>)
+                        outs(%arg2 : tensor<2x1x1x2x2x8x8xf32>) {
+  ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+    %1 = arith.extf %in : bf16 to f32
+    %2 = arith.extf %in_0 : bf16 to f32
+    %3 = arith.mulf %1, %2 : f32
+    %4 = arith.addf %out, %3 : f32
+    linalg.yield %4 : f32
+  } -> tensor<2x1x1x2x2x8x8xf32>
+  return %0 : tensor<2x1x1x2x2x8x8xf32>
+}
+//      CHECK: func @generic_batch_matmul_two_batches
+//  CHECK-NOT:   iree_codegen.ukernel.generic
+//      CHECK:   linalg.generic

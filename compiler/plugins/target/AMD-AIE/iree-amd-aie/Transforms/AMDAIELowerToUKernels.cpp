@@ -81,18 +81,25 @@ static std::string typeToString(Type type) {
 /// We need to fetch the tiling at M, N and K for the input tensors along with
 /// the intrinsics that the ukernel supports. The following utility helps us
 /// fetch the same.
-static std::tuple<int, int, int, int> getTilingInfo(ShapedType shapedType) {
-  SmallVector<int64_t> shapeVec(shapedType.getShape());
-  int index = 0;
-  if (shapeVec.size() == 6) {
-    index = 2;
-  } else {
-    assert(shapeVec.size() == 4 &&
-           "lhs/rhs/out shape should have rank either 4 or 6");
-  }
-  int M = shapeVec[index + 1] * shapeVec[index + 2];
-  int N = shapeVec[index] * shapeVec[index + 3];
-  return {M, N, shapeVec[index + 2], shapeVec[index + 3]};
+///
+/// A ukernel computes one core tile, which is the trailing four dimensions of a
+/// packed operand: [outer1, outer0, inner0, inner1]. Any leading dimensions
+/// (outer pack levels, batch) are tiled to one iteration per core, so they must
+/// be unit; otherwise the ukernel would compute only the first tile. An
+/// unpacked 2-D tile (the GEMV pipeline's) is not a packed core tile.
+static FailureOr<std::tuple<int, int, int, int>> getTilingInfo(
+    ShapedType shapedType) {
+  if (!shapedType.hasStaticShape() || shapedType.getRank() < 4)
+    return failure();
+  ArrayRef<int64_t> shape = shapedType.getShape();
+  int index = shape.size() - 4;
+  if (llvm::any_of(shape.take_front(index),
+                   [](int64_t size) { return size != 1; }))
+    return failure();
+  int M = shape[index + 1] * shape[index + 2];
+  int N = shape[index] * shape[index + 3];
+  return std::make_tuple(M, N, static_cast<int>(shape[index + 2]),
+                         static_cast<int>(shape[index + 3]));
 }
 
 /// Matches a linalg.generic operation which is basically a tiled matmul and
@@ -121,31 +128,33 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchMatmulDAGForUKernel(
   Type outElemType = outType.getElementType();
   // The matmul ukernels take packed tiles. An unpacked 2-D tile (the GEMV
   // pipeline's) is left to the non-ukernel path.
-  if (!llvm::all_of(TypeRange{lhsType, rhsType, outType}, [](Type type) {
-        int64_t rank = cast<ShapedType>(type).getRank();
-        return rank == 4 || rank == 6;
-      })) {
-    return rewriter.notifyMatchFailure(op, "operands are not packed tiles");
+  FailureOr<std::tuple<int, int, int, int>> lhsTiling = getTilingInfo(lhsType);
+  FailureOr<std::tuple<int, int, int, int>> outTiling = getTilingInfo(outType);
+  if (failed(lhsTiling) || failed(outTiling) ||
+      failed(getTilingInfo(rhsType))) {
+    return rewriter.notifyMatchFailure(
+        op, "operands are not single packed core tiles");
   }
 
   // Tiling for M x K x N as well as the corresponding inner tiling intrinsics
   // r x s x t.
   int M, N, K, r, s, t;
-  std::tie(M, K, r, s) = getTilingInfo(lhsType);
-  std::tie(std::ignore, N, std::ignore, t) = getTilingInfo(outType);
-  // The matmul ukernels process 2x2 vector instructions per step and would
-  // read and write past the tile for an odd count, so leave such a tile to the
-  // non-ukernel path.
-  if ((M / r) % 2 != 0 || (N / t) % 2 != 0) {
+  std::tie(M, K, r, s) = *lhsTiling;
+  std::tie(std::ignore, N, std::ignore, t) = *outTiling;
+  std::optional<AMDAIEDevice> device =
+      getConfigAMDAIEDevice(IREE::HAL::ExecutableTargetAttr::lookup(op));
+  // A ukernel that processes several vector instructions per step would read
+  // and write past a tile that does not hold a multiple of them, so leave such
+  // a tile to the non-ukernel path.
+  int64_t blockMultiple = device ? getMatmulUKernelBlockMultiple(*device) : 2;
+  if ((M / r) % blockMultiple != 0 || (N / t) % blockMultiple != 0) {
     return rewriter.notifyMatchFailure(
-        op, "tile needs an even number of vector instructions in M and N");
+        op, "tile is not a multiple of the ukernel step in M and N");
   }
   // A transposed B is read as [n][k] blocks, which each template supports on
   // its own. Only the npu4 templates do so far.
   // TODO: Other devices tile a transposed B matmul for the ukernel
   // (`KernelDispatch`) although it is not lowered to one here.
-  std::optional<AMDAIEDevice> device =
-      getConfigAMDAIEDevice(IREE::HAL::ExecutableTargetAttr::lookup(op));
   if (!device || (transposeB && !isAie2P(*device)) ||
       !hasUKernelTemplate(*device, ukernelName,
                           {lhsElemType, rhsElemType, outElemType},
@@ -265,10 +274,7 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchFillDAGForUKernel(
         op, "no ukernel template for the element type");
   }
 
-  // A 2-D fill (unpacked tile) or a packed 4-D/6-D one (`getTilingInfo`).
-  if (!llvm::is_contained({2, 4, 6}, outType.getRank())) {
-    return rewriter.notifyMatchFailure(op, "fill is not 2-D, 4-D or 6-D");
-  }
+  // A 2-D fill (unpacked tile) or a packed core tile (`getTilingInfo`).
   int M, N, r, t;
   if (outType.getRank() == 2) {
     M = outType.getDimSize(0);
@@ -276,7 +282,12 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchFillDAGForUKernel(
   } else {
     // Tiling for M x N as well as the corresponding inner tiling intrinsics r x
     // t.
-    std::tie(M, N, r, t) = getTilingInfo(outType);
+    FailureOr<std::tuple<int, int, int, int>> tiling = getTilingInfo(outType);
+    if (failed(tiling)) {
+      return rewriter.notifyMatchFailure(
+          op, "fill is neither 2-D nor a single packed core tile");
+    }
+    std::tie(M, N, r, t) = *tiling;
   }
 
   std::string elemTypeAndSize = typeToString(outElemType) + "_" +
@@ -345,6 +356,11 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchTruncIDAGForUKernel(
   Type inElemType = inType.getElementType();
   Type outElemType = outType.getElementType();
   // Checked before `checkIsShiftTruncIAndReturnShift`, which may create IR.
+  FailureOr<std::tuple<int, int, int, int>> tiling = getTilingInfo(outType);
+  if (failed(tiling)) {
+    return rewriter.notifyMatchFailure(
+        op, "output is not a single packed core tile");
+  }
   std::optional<AMDAIEDevice> device =
       getConfigAMDAIEDevice(IREE::HAL::ExecutableTargetAttr::lookup(op));
   if (!device ||
@@ -364,7 +380,7 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchTruncIDAGForUKernel(
   // Tiling for M x N as well as the corresponding inner tiling intrinsics r x
   // t.
   int M, N, r, t;
-  std::tie(M, N, r, t) = getTilingInfo(outType);
+  std::tie(M, N, r, t) = *tiling;
   std::string elemTypeAndSize = typeToString(inElemType) + "_" +
                                 typeToString(outElemType) + "_" +
                                 std::to_string(M) + "x" + std::to_string(N);

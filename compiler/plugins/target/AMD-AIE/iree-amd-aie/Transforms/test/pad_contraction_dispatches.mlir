@@ -425,21 +425,21 @@ module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
 
 // -----
 
-// With ukernels enabled the M/N multiples double (num_rows*2*instrM = 64,
-// num_cols*2*instrN = 128), because the matmul ukernels need an even number of
-// vector instructions per core. M=196 is padded to 256 (not 224) and N=64,
-// already divisible without ukernels, is padded to 128.
+// The npu4 matmul ukernels take any number of vector instruction blocks per
+// core, so with ukernels enabled the M/N multiples are the same as without
+// (num_rows*instrM = 32, num_cols*instrN = 64): M=196 is padded to 224 and N=64
+// is left alone.
 
 // CHECK-LABEL: func.func @matmul_uk
-// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<256x64xbf16>>
-// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xbf16>>
-// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<256x128xf32>>
-// CHECK:         linalg.matmul ins(%{{.+}}, %{{.+}} : tensor<256x64xbf16>, tensor<64x128xbf16>) outs(%{{.+}} : tensor<256x128xf32>)
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<224x64xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x64xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<224x64xf32>>
+// CHECK:         linalg.matmul ins(%{{.+}}, %{{.+}} : tensor<224x64xbf16>, tensor<64x64xbf16>) outs(%{{.+}} : tensor<224x64xf32>)
 // CHECK-LABEL: util.func public @main_uk
 // CHECK:         flow.dispatch @dispatch_uk::@matmul_uk
-// CHECK-SAME:      : (tensor<256x64xbf16>, tensor<64x128xbf16>) -> tensor<256x128xf32>
-// CHECK:         flow.dispatch @crop_executable_2::@crop_dispatch_2
-// CHECK-SAME:      : (tensor<256x128xf32>) -> tensor<196x64xf32>
+// CHECK-SAME:      : (tensor<224x64xbf16>, tensor<64x64xbf16>) -> tensor<224x64xf32>
+// CHECK:         flow.dispatch @crop_executable_1::@crop_dispatch_1
+// CHECK-SAME:      : (tensor<224x64xf32>) -> tensor<196x64xf32>
 module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
   util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "matmul"}>]> : !hal.device
   util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
@@ -469,17 +469,17 @@ module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
 
 // -----
 
-// With ukernels enabled a transpose_b matmul gets the same doubled multiples as
-// a plain matmul: M 2 -> 64, N 64 -> 128. (M == 1 takes the GEMV pipeline and
+// With ukernels enabled a transpose_b matmul gets the same multiples as a
+// plain matmul: M 2 -> 32, N 64 unchanged. (M == 1 takes the GEMV pipeline and
 // is not padded, see @matmul_gemv.)
 
 // CHECK-LABEL: func.func @matmul_tb_uk
-// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x64xbf16>>
-// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<128x64xbf16>>
-// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<64x128xf32>>
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<32x64xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x64xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<32x64xf32>>
 // CHECK-LABEL: util.func public @main_tb_uk
 // CHECK:         flow.dispatch @dispatch_tb_uk::@matmul_tb_uk
-// CHECK-SAME:      : (tensor<64x64xbf16>, tensor<128x64xbf16>) -> tensor<64x128xf32>
+// CHECK-SAME:      : (tensor<32x64xbf16>, tensor<64x64xbf16>) -> tensor<32x64xf32>
 module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
   util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "matmul"}>]> : !hal.device
   util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device

@@ -292,6 +292,10 @@ FailureOr<GemvNTiling> chooseGemvNTiling(int64_t M, int64_t N, int64_t kTile,
   return best;
 }
 
+int64_t getMatmulUKernelBlockMultiple(AMDAIEDevice device) {
+  return isAie2P(device) ? 1 : 2;
+}
+
 /// Utility to retrieve a constant index from an OpFoldResult.
 int64_t getConstantIndexOrAssert(OpFoldResult ofr) {
   std::optional<int64_t> res = getConstantIntValue(ofr);

@@ -92,9 +92,9 @@ struct PaddingMultiples {
 /// entirely from the device info tables (no hardcoded geometry): M/N from the
 /// core-array shape (num_rows/num_cols) times the vector instruction size, K
 /// from the shared pack-peel reduction tile. If the matmul is lowered to a
-/// ukernel M/N are doubled, because the matmul ukernels process 2x2 vector
-/// instructions per step and need an even count per core (KernelDispatch picks
-/// the per-core tile to match).
+/// ukernel M/N are also multiplied by the number of vector instructions the
+/// ukernel processes per step (`getMatmulUKernelBlockMultiple`; KernelDispatch
+/// picks the per-core tile to match).
 ///
 /// An M == 1 matmul the GEMV pipeline takes (KernelDispatch, same predicate;
 /// `gemvCandidate` is the part of it that is not the shape) has its own
@@ -147,7 +147,7 @@ static std::optional<PaddingMultiples> getPaddingMultiples(
       hasUkernel(target.getConfiguration(), "matmul") &&
       hasUKernelTemplate(*device, "matmul",
                          {lhsElemType, rhsElemType, accElemType}, transposeB);
-  int64_t perCore = useUKernel ? 2 : 1;
+  int64_t perCore = useUKernel ? getMatmulUKernelBlockMultiple(*device) : 1;
   return PaddingMultiples{
       /*m=*/*numRows * perCore * (*instr)[0],
       /*n=*/*numCols * perCore * (*instr)[1],
