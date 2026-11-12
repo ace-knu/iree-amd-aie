@@ -67,6 +67,13 @@ struct AMDAIEOptions {
   // too. Harmless while every contraction is placed on the accelerator; revisit
   // if the placement rules change.
   bool demoteContractionInputsToBf16{false};
+  // With the demotion above, whether convolutions are demoted too (matmuls
+  // always are). Off keeps convolutions f32, which then stay on the host
+  // under root placement (npu4 has no f32 matmul instruction). The demote
+  // pass in the current IREE drops the strides and dilations of a demoted
+  // convolution (fixed upstream in iree-org/iree 1d34a283f), so a strided
+  // convolution (e.g. a ViT patch embedding) computes the wrong windows.
+  bool demoteConvolutions{true};
   // Experiment (default empty = off): pins dispatches to devices by dispatch
   // number / name rules, e.g. "d2=npu;~matmul=gpu;*=cpu" or "@<file>". See the
   // `placement-map` option of AMDAIEAssignDeviceAffinities.
@@ -214,6 +221,15 @@ struct AMDAIEOptions {
             "Demote the inputs of contraction ops (matmul + convolution) from "
             "f32 to bf16 during preprocessing (accumulation stays f32). Needed "
             "to run f32 models on npu4, which has no f32 vector path."));
+
+    binder.opt<bool>(
+        "iree-amdaie-demote-convolutions", demoteConvolutions,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-demote-contraction-inputs-to-bf16, demote "
+            "convolutions too (default). Off demotes matmuls only and keeps "
+            "convolutions f32 (the current IREE demote pass drops a "
+            "convolution's strides and dilations)."));
 
     binder.opt<std::string>(
         "iree-amdaie-placement-map", placementMap, llvm::cl::cat(category),

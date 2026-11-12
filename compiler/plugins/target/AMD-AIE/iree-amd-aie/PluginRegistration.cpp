@@ -60,7 +60,9 @@ struct AMDAIESession
     if (options.demoteContractionInputsToBf16) {
       passManager.addPass(GlobalOptimization::createDemoteContractionInputsPass(
           GlobalOptimization::DemoteType::BF16,
-          GlobalOptimization::DemoteOperation::All));
+          options.demoteConvolutions
+              ? GlobalOptimization::DemoteOperation::All
+              : GlobalOptimization::DemoteOperation::Matmul));
     }
     // Move NCHW max pooling to NHWC so it matches the channels-last convs
     // (the upstream channels-last pass skips pooling); the transposes this
