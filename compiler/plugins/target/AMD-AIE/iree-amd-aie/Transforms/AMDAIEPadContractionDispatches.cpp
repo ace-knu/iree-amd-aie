@@ -16,13 +16,18 @@
 // tile multiples, at the Flow dispatch boundary.
 //
 // Runs right after `AMDAIEAssignDeviceAffinities`, when every `flow.dispatch`
-// already carries a `stream.affinity` and dispatch regions are outlined. This
-// pass assumes the amd-aie contraction dispatch is a plain matmul
-// (`empty -> fill(0) -> matmul -> store`), optionally with a unary elementwise
-// epilogue (ReLU, truncf) between the matmul and the store; a bias has been
-// folded into K by AMDAIEFoldBiasIntoContractionDispatches or split into its own
-// dispatch upstream. For such a dispatch pinned to an amd-aie device
-// whose M/K dims are not multiples of the target tiles, it:
+// already carries a `stream.affinity` and dispatch regions are outlined. The
+// amd-aie contraction dispatch is `empty -> fill(0) -> contraction`, followed
+// by an optional chain of elementwise ops fused into the dispatch (an epilogue:
+// ReLU, truncf, requantization, a transposed layout of the result), then a
+// store of the last value; a bias has been folded into K (by
+// AMDAIEFoldBiasIntoReduction or AMDAIEFoldBiasIntoContractionDispatches) or
+// split into its own dispatch upstream. The contraction is any linalg op with a
+// multiply-accumulate body and exactly one M, N and K loop -- named (matmul,
+// batch_matmul, ...) or linalg.generic, with any number of batch loops, which
+// are left unpadded. Operand and result shapes follow from the indexing maps.
+// For such a dispatch pinned to an amd-aie device whose M/N/K are not multiples
+// of the target tiles, it:
 //   * zero-pads the matmul operands to the padded shape *outside* the dispatch:
 //     a constant operand (a weight) at compile time into a new global, any
 //     other on the host by a pad dispatch, and
@@ -37,6 +42,13 @@
 // which only crops a contiguous outer-dim range) lets the inner N dim be cropped
 // with a strided extraction, so a dispatch whose N is non-divisible (e.g. a
 // 1000-class classifier matmul) is padded and cropped like M.
+//
+// An epilogue grows with the contraction result: the padded loop sizes follow
+// each op's indexing maps, its init grows, and its other tensor inputs loaded
+// from bindings are zero-padded like the contraction operands. The padded
+// rows/columns of the result are garbage (a requantized zero, ...) and are
+// cropped away. A dispatch whose epilogue would need to grow a tensor that is
+// not loaded from a binding is left alone.
 //
 // The padding multiples are read from each dispatch's own device affinity
 // (affinity -> device global -> executable target attr), never hardcoded, so the
@@ -84,8 +96,9 @@ struct PaddingMultiples {
 /// instructions per step and need an even count per core (KernelDispatch picks
 /// the per-core tile to match).
 ///
-/// An M == 1 matmul the GEMV pipeline takes (KernelDispatch, same predicate)
-/// has its own multiples: M is left untiled, N is spread over every core in
+/// An M == 1 matmul the GEMV pipeline takes (KernelDispatch, same predicate;
+/// `gemvCandidate` is the part of it that is not the shape) has its own
+/// multiples: M is left untiled, N is spread over every core in
 /// whole multiples of `kGemvNPerCoreMultiple` outputs when the target allows
 /// it (`gemv_pad_n`), and K is a multiple of the matvec ukernel's vector when
 /// the tile is lowered to it, or of the full GEMV K tile (`kGemvKTile`) once K
@@ -93,12 +106,13 @@ struct PaddingMultiples {
 /// nullopt if `target` is not a recognized amd-aie target.
 static std::optional<PaddingMultiples> getPaddingMultiples(
     IREE::HAL::ExecutableTargetAttr target, int64_t m, int64_t k,
-    Type lhsElemType, Type rhsElemType, Type accElemType, bool transposeB) {
+    Type lhsElemType, Type rhsElemType, Type accElemType, bool transposeB,
+    bool gemvCandidate) {
   std::optional<AMDAIEDevice> device = getConfigAMDAIEDevice(target);
   std::optional<int64_t> numRows = getConfigNumRows(target);
   std::optional<int64_t> numCols = getConfigNumColumns(target);
   if (!device || !numRows || !numCols) return std::nullopt;
-  if (isGemvShape(m, transposeB)) {
+  if (gemvCandidate && isGemvShape(m, transposeB)) {
     bool useMatvec =
         hasGemvMatvecUKernel(*device, target.getConfiguration(), lhsElemType,
                              rhsElemType, accElemType);
@@ -140,37 +154,63 @@ static std::optional<PaddingMultiples> getPaddingMultiples(
       /*k=*/getPackPeelReductionTile(/*kPackScaleL1=*/1)};
 }
 
-/// A plain matmul (`empty -> fill -> matmul [-> epilogue] -> store`) inside a
-/// dispatch executable, with the ops/bindings needed to grow its M/K dims. Sizes are
-/// intentionally not cached here -- they are read from each caller dispatch's
-/// operands so a shared executable can be handled per caller.
+/// A tensor input of an epilogue op other than the value coming down the chain.
+struct EpilogueInput {
+  linalg::GenericOp op;
+  unsigned operandNo;  // the DPS input operand number in `op`
+  // Set when the input is a full-tensor load of a binding (it can then be
+  // padded on the host); null otherwise (it must not need to grow).
+  IREE::TensorExt::DispatchTensorLoadOp load;
+  BlockArgument arg;
+};
+
+/// A contraction (`empty -> fill -> contraction [-> epilogue chain] -> store`)
+/// inside a dispatch executable, with the ops/bindings needed to grow it. Sizes
+/// are intentionally not cached here -- they are read from each caller
+/// dispatch's operands so a shared executable can be handled per caller.
 struct MatmulInfo {
-  linalg::MatmulOp matmul;
+  linalg::LinalgOp matmul;
+  unsigned mLoop, nLoop, kLoop;  // the contraction's M/N/K loop dims
   IREE::TensorExt::DispatchTensorLoadOp lhsLoad, rhsLoad;
   BlockArgument lhsArg, rhsArg;  // executable bindings feeding LHS/RHS
   linalg::FillOp fill;           // output init: matmul outs = fill(empty)
   tensor::EmptyOp empty;
   IREE::TensorExt::DispatchTensorStoreOp store;  // writes the output binding
   BlockArgument outArg;                          // the output binding
-  linalg::GenericOp epilogue;  // unary elementwise op on the result, or null
+  // Elementwise ops from the contraction result to the stored value, in order,
+  // and for each the DPS input operand number the previous value comes in on.
+  SmallVector<linalg::GenericOp> epilogue;
+  SmallVector<unsigned> epilogueChainOperand;
+  SmallVector<EpilogueInput> epilogueInputs;
 };
 
-/// Inspects the func for a single plain matmul: LHS/RHS from full-tensor loads
-/// of bindings, an `empty`+`fill` output init, and the matmul result stored to
-/// the output binding directly or through a unary elementwise epilogue with an
-/// `empty` init.
+/// Inspects the func for a single static contraction: LHS/RHS from full-tensor
+/// loads of bindings, an `empty`+`fill` output init, and the result stored to
+/// the output binding directly or through a chain of elementwise ops.
 static std::optional<MatmulInfo> getMatmulInfo(func::FuncOp func) {
-  SmallVector<linalg::MatmulOp> matmuls;
-  func.walk([&](linalg::MatmulOp op) { matmuls.push_back(op); });
+  SmallVector<linalg::LinalgOp> matmuls;
+  func.walk([&](linalg::LinalgOp op) {
+    if (!isa<linalg::FillOp>(op) && linalg::isaContractionOpInterface(op))
+      matmuls.push_back(op);
+  });
   if (matmuls.size() != 1) return std::nullopt;
-  linalg::MatmulOp matmul = matmuls.front();
+  linalg::LinalgOp matmul = matmuls.front();
   // Padding computes static padded shapes.
   if (!llvm::all_of(matmul->getOperandTypes(), [](Type t) {
         return cast<ShapedType>(t).hasStaticShape();
       }))
     return std::nullopt;
-  auto lhsLoad = getFullTensorLoad(matmul.getInputs()[0]);
-  auto rhsLoad = getFullTensorLoad(matmul.getInputs()[1]);
+  if (matmul.getNumDpsInputs() != 2 || matmul.getNumDpsInits() != 1 ||
+      !llvm::all_of(matmul.getIndexingMapsArray(),
+                    [](AffineMap m) { return m.isProjectedPermutation(); }))
+    return std::nullopt;
+  FailureOr<linalg::ContractionDimensions> dims =
+      linalg::inferContractionDims(matmul);
+  if (failed(dims) || dims->m.size() != 1 || dims->n.size() != 1 ||
+      dims->k.size() != 1)
+    return std::nullopt;
+  auto lhsLoad = getFullTensorLoad(matmul.getDpsInputs()[0]);
+  auto rhsLoad = getFullTensorLoad(matmul.getDpsInputs()[1]);
   if (!lhsLoad || !rhsLoad) return std::nullopt;
   auto lhsArg = dyn_cast<BlockArgument>(lhsLoad.getSource());
   auto rhsArg = dyn_cast<BlockArgument>(rhsLoad.getSource());
@@ -184,67 +224,104 @@ static std::optional<MatmulInfo> getMatmulInfo(func::FuncOp func) {
       [&](IREE::TensorExt::DispatchTensorStoreOp s) { stores.push_back(s); });
   if (stores.size() != 1) return std::nullopt;
   auto store = stores.front();
-  linalg::GenericOp epilogue;
-  if (store.getValue() != matmul.getResult(0)) {
-    epilogue = store.getValue().getDefiningOp<linalg::GenericOp>();
-    if (!epilogue ||
-        !isUnaryElementwiseEpilogue(epilogue, matmul.getResult(0)) ||
-        !matmul.getResult(0).hasOneUse() ||
-        !epilogue.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>())
-      return std::nullopt;
-  }
   auto outArg = dyn_cast<BlockArgument>(store.getTarget());
   if (!outArg) return std::nullopt;
-  return MatmulInfo{matmul, lhsLoad, rhsLoad, lhsArg, rhsArg,
-                    fill,   empty,   store,   outArg, epilogue};
+  // The store writes the whole binding.
+  auto storedType = cast<RankedTensorType>(store.getValue().getType());
+  for (OpFoldResult o : store.getMixedOffsets())
+    if (!isConstantIntValue(o, 0)) return std::nullopt;
+  for (OpFoldResult st : store.getMixedStrides())
+    if (!isConstantIntValue(st, 1)) return std::nullopt;
+  if (!storedType.hasStaticShape() ||
+      storedType.getShape() !=
+          cast<IREE::TensorExt::DispatchTensorType>(outArg.getType())
+              .asRankedTensorType()
+              .getShape())
+    return std::nullopt;
+
+  MatmulInfo info{matmul,  dims->m.front(), dims->n.front(), dims->k.front(),
+                  lhsLoad, rhsLoad,         lhsArg,          rhsArg,
+                  fill,    empty,           store,           outArg};
+
+  // Walk the epilogue: each value down the chain has a single use, an
+  // elementwise generic (all loops parallel, projected-permutation maps) that
+  // reads it through a permutation and writes one result through a
+  // permutation into a `tensor.empty` init.
+  Value cur = matmul->getResult(0);
+  while (cur != store.getValue()) {
+    if (!cur.hasOneUse()) return std::nullopt;
+    auto generic = dyn_cast<linalg::GenericOp>(*cur.getUsers().begin());
+    if (!generic || generic.getNumDpsInits() != 1 ||
+        generic.getNumParallelLoops() != generic.getNumLoops() ||
+        !llvm::all_of(generic.getIndexingMapsArray(),
+                      [](AffineMap m) { return m.isProjectedPermutation(); }))
+      return std::nullopt;
+    if (!generic.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>())
+      return std::nullopt;
+    if (!generic.getMatchingIndexingMap(generic.getDpsInitOperand(0))
+             .isPermutation())
+      return std::nullopt;
+    std::optional<unsigned> chainOperand;
+    for (OpOperand *in : generic.getDpsInputOperands()) {
+      unsigned no = in->getOperandNumber();
+      if (in->get() == cur) {
+        if (chainOperand ||
+            !generic.getMatchingIndexingMap(in).isPermutation())
+          return std::nullopt;
+        chainOperand = no;
+        continue;
+      }
+      if (!isa<RankedTensorType>(in->get().getType())) continue;  // scalar
+      EpilogueInput input{generic, no, nullptr, nullptr};
+      if (auto load = getFullTensorLoad(in->get())) {
+        auto arg = dyn_cast<BlockArgument>(load.getSource());
+        // A binding the contraction also reads would be padded twice.
+        if (arg && arg != lhsArg && arg != rhsArg) {
+          input.load = load;
+          input.arg = arg;
+        }
+      }
+      info.epilogueInputs.push_back(input);
+    }
+    info.epilogue.push_back(generic);
+    info.epilogueChainOperand.push_back(*chainOperand);
+    cur = generic.getResult(0);
+  }
+  return info;
 }
 
-/// Grows the output init (`empty`+`fill`) and the matmul result to [mPad, nPad].
-static void growMatmulInit(IRRewriter &rewriter, MatmulInfo &info, int64_t mPad,
-                           int64_t nPad) {
+/// Grows the output init (`empty`+`fill`) and the contraction result to
+/// `outShape`.
+static void growMatmulInit(IRRewriter &rewriter, MatmulInfo &info,
+                           ArrayRef<int64_t> outShape) {
   Location loc = info.fill.getLoc();
   Type elemType =
-      cast<RankedTensorType>(info.matmul.getResult(0).getType()).getElementType();
+      cast<RankedTensorType>(info.matmul->getResult(0).getType()).getElementType();
   rewriter.setInsertionPoint(info.empty);
-  Value newEmpty = rewriter.create<tensor::EmptyOp>(
-      loc, ArrayRef<int64_t>{mPad, nPad}, elemType);
+  Value newEmpty = rewriter.create<tensor::EmptyOp>(loc, outShape, elemType);
   rewriter.setInsertionPoint(info.fill);
   Value cst = info.fill.getInputs()[0];
   auto newFill =
       rewriter.create<linalg::FillOp>(loc, ValueRange{cst}, ValueRange{newEmpty});
   info.matmul.setDpsInitOperand(0, newFill.getResult(0));
-  info.matmul.getResult(0).setType(RankedTensorType::get({mPad, nPad}, elemType));
+  info.matmul->getResult(0).setType(RankedTensorType::get(outShape, elemType));
   rewriter.eraseOp(info.fill);
-  // The epilogue may share the `empty` as its init; it is grown after this.
-  if (info.empty.use_empty()) rewriter.eraseOp(info.empty);
+  // The empty may also be an epilogue's init (same type, CSE'd).
+  if (info.empty->use_empty()) rewriter.eraseOp(info.empty);
 }
 
-/// Grows the epilogue (if any) to [mPad, nPad] after the matmul result has
-/// grown, then the output binding, and rewrites the store to write the full
-/// padded result.
+/// Grows the output binding and rewrites the store to write the full padded
+/// `outShape` result (the contraction's, or its epilogue's).
 static void growOutputStore(IRRewriter &rewriter, MatmulInfo &info,
-                            int64_t mPad, int64_t nPad) {
-  Value result = info.matmul.getResult(0);
-  if (linalg::GenericOp epilogue = info.epilogue) {
-    auto empty = epilogue.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>();
-    rewriter.setInsertionPoint(epilogue);
-    auto paddedType = RankedTensorType::get(
-        {mPad, nPad}, getElementTypeOrSelf(empty.getType()));
-    Value newEmpty = rewriter.create<tensor::EmptyOp>(
-        empty.getLoc(), paddedType.getShape(), paddedType.getElementType());
-    epilogue.setDpsInitOperand(0, newEmpty);
-    epilogue.getResult(0).setType(paddedType);
-    if (empty.use_empty()) rewriter.eraseOp(empty);
-    result = epilogue.getResult(0);
-  }
+                            Value stored, ArrayRef<int64_t> outShape) {
   auto dtt = cast<IREE::TensorExt::DispatchTensorType>(info.outArg.getType());
   auto newTensorType = RankedTensorType::get(
-      {mPad, nPad}, dtt.asRankedTensorType().getElementType());
+      outShape, dtt.asRankedTensorType().getElementType());
   info.outArg.setType(IREE::TensorExt::DispatchTensorType::get(dtt.getAccess(),
                                                                newTensorType));
   rewriter.setInsertionPoint(info.store);
   rewriter.create<IREE::TensorExt::DispatchTensorStoreOp>(
-      info.store.getLoc(), result, info.outArg,
+      info.store.getLoc(), stored, info.outArg,
       /*targetDynamicDims=*/ValueRange{});
   rewriter.eraseOp(info.store);
 }
@@ -424,48 +501,136 @@ void AMDAIEPadContractionDispatchesPass::runOnOperation() {
     auto rhsType =
         cast<RankedTensorType>(dispatch.getArguments()[rhsArgNo].getType());
     SmallVector<AffineMap> maps = info->matmul.getIndexingMapsArray();
-    unsigned lhsMPos = operandDimForLoop(maps[0], /*M=*/0);
-    unsigned lhsKPos = operandDimForLoop(maps[0], /*K=*/2);
-    unsigned rhsNPos = operandDimForLoop(maps[1], /*N=*/1);
-    unsigned rhsKPos = operandDimForLoop(maps[1], /*K=*/2);
-    int64_t m = lhsType.getShape()[lhsMPos];
-    int64_t k = lhsType.getShape()[lhsKPos];
-    int64_t n = rhsType.getShape()[rhsNPos];
+    // Logical loop sizes, read from this caller's operands through the
+    // indexing maps (robust to a shared executable whose bindings a previous
+    // caller already padded).
+    SmallVector<int64_t> loops(info->matmul.getNumLoops(), 0);
+    for (auto [map, type] :
+         llvm::zip_equal(ArrayRef<AffineMap>(maps).take_front(2),
+                         ArrayRef<RankedTensorType>{lhsType, rhsType}))
+      for (unsigned i = 0, e = map.getNumResults(); i < e; ++i)
+        loops[map.getDimPosition(i)] = type.getShape()[i];
+    int64_t m = loops[info->mLoop], n = loops[info->nLoop],
+            k = loops[info->kLoop];
     Type outElemType =
-        cast<RankedTensorType>(info->matmul.getResult(0).getType())
+        cast<RankedTensorType>(info->matmul->getResult(0).getType())
             .getElementType();
+    std::optional<unsigned> rhsNPos = maps[1].getResultPosition(
+        getAffineDimExpr(info->nLoop, rewriter.getContext()));
+    std::optional<unsigned> rhsKPos = maps[1].getResultPosition(
+        getAffineDimExpr(info->kLoop, rewriter.getContext()));
+    if (!rhsNPos || !rhsKPos) continue;
 
+    // The GEMV pipeline takes only a plain 2-D matmul with at most a unary
+    // epilogue (KernelDispatch `isGemvLike`).
+    bool gemvCandidate =
+        info->matmul.getNumLoops() == 3 &&
+        (info->epilogue.empty() ||
+         (info->epilogue.size() == 1 &&
+          isUnaryElementwiseEpilogue(info->epilogue.front(),
+                                     info->matmul->getResult(0))));
     std::optional<PaddingMultiples> mult = getPaddingMultiples(
         target, m, k, lhsType.getElementType(), rhsType.getElementType(),
-        outElemType, /*transposeB=*/rhsNPos < rhsKPos);
+        outElemType, /*transposeB=*/*rhsNPos < *rhsKPos, gemvCandidate);
     if (!mult) continue;
 
-    int64_t mPad = roundUpToMultiple(m, mult->m);
-    int64_t nPad = roundUpToMultiple(n, mult->n);
-    int64_t kPad = roundUpToMultiple(k, mult->k);
-    if (mPad == m && nPad == n && kPad == k) continue;  // already divisible
-    // Any output dim (M outer and/or N inner) may be padded; the grown result is
-    // cropped back on the host by a single extract_slice dispatch.
-    bool padOut = mPad != m || nPad != n;
+    SmallVector<int64_t> padded(loops);
+    padded[info->mLoop] = roundUpToMultiple(m, mult->m);
+    padded[info->nLoop] = roundUpToMultiple(n, mult->n);
+    padded[info->kLoop] = roundUpToMultiple(k, mult->k);
+    if (padded == loops) continue;  // already divisible
+    // Any output dim (M and/or N) may be padded; the grown result is cropped
+    // back on the host by a single extract_slice dispatch.
+    bool padOut = padded[info->mLoop] != m || padded[info->nLoop] != n;
 
-    // Padded operand shapes placed at each operand's own M/N/K dim positions, so
-    // the RHS layout (plain [K,N] or transpose_b [N,K]) is preserved.
-    SmallVector<int64_t, 2> lhsPad(2), rhsPad(2);
-    lhsPad[lhsMPos] = mPad;
-    lhsPad[lhsKPos] = kPad;
-    rhsPad[rhsNPos] = nPad;
-    rhsPad[rhsKPos] = kPad;
+    // Operand/result shapes at given loop sizes, each in its own layout (plain
+    // or transposed, with batch dims), from its indexing map.
+    auto shapeOf = [](AffineMap map, ArrayRef<int64_t> sizes) {
+      SmallVector<int64_t> shape;
+      for (unsigned i = 0, e = map.getNumResults(); i < e; ++i)
+        shape.push_back(sizes[map.getDimPosition(i)]);
+      return shape;
+    };
+    SmallVector<int64_t> lhsPad = shapeOf(maps[0], padded);
+    SmallVector<int64_t> rhsPad = shapeOf(maps[1], padded);
+    SmallVector<int64_t> outPad = shapeOf(maps[2], padded);
+    SmallVector<int64_t> outShape = shapeOf(maps[2], loops);
+
+    // Carry the padded and logical shapes down the epilogue: each op's loop
+    // sizes come from the value it reads down the chain (through a
+    // permutation), and its result and other inputs follow from its maps.
+    SmallVector<SmallVector<int64_t>> epiloguePadLoops, epilogueLoops;
+    SmallVector<int64_t> storedPad = outPad, storedShape = outShape;
+    for (auto [op, chainNo] :
+         llvm::zip_equal(info->epilogue, info->epilogueChainOperand)) {
+      AffineMap inMap = op.getIndexingMapsArray()[chainNo];
+      SmallVector<int64_t> padLoops(op.getNumLoops()), logLoops(op.getNumLoops());
+      for (unsigned i = 0, e = inMap.getNumResults(); i < e; ++i) {
+        padLoops[inMap.getDimPosition(i)] = storedPad[i];
+        logLoops[inMap.getDimPosition(i)] = storedShape[i];
+      }
+      AffineMap initMap = op.getMatchingIndexingMap(op.getDpsInitOperand(0));
+      storedPad = shapeOf(initMap, padLoops);
+      storedShape = shapeOf(initMap, logLoops);
+      epiloguePadLoops.push_back(padLoops);
+      epilogueLoops.push_back(logLoops);
+    }
+    auto loopsOf = [&](linalg::GenericOp op, bool pad) {
+      unsigned i = llvm::find(info->epilogue, op) - info->epilogue.begin();
+      return pad ? epiloguePadLoops[i] : epilogueLoops[i];
+    };
+    // The epilogue's other inputs: padded and logical shapes. One that is not
+    // loaded from a binding cannot be padded on the host, so it must not grow;
+    // one that is must match this caller's operand.
+    SmallVector<SmallVector<int64_t>> inputPad;
+    bool supported = true;
+    for (EpilogueInput &in : info->epilogueInputs) {
+      AffineMap map = in.op.getIndexingMapsArray()[in.operandNo];
+      SmallVector<int64_t> pad = shapeOf(map, loopsOf(in.op, true));
+      SmallVector<int64_t> logical = shapeOf(map, loopsOf(in.op, false));
+      if (!in.load) {
+        supported &= pad == logical;
+      } else {
+        auto type = cast<RankedTensorType>(
+            dispatch.getArguments()[in.arg.getArgNumber()].getType());
+        supported &= type.getShape() == ArrayRef<int64_t>(logical);
+      }
+      inputPad.push_back(pad);
+    }
+    if (!supported) continue;
 
     // Rewrite the executable once per shared executable: grow the LHS and RHS
-    // bindings; when an output dim is padded grow the output init, matmul result
-    // and store binding too (the dispatch stays fully divisible, cropped on
-    // host). The output is always [M,N], so its grown shape is [mPad, nPad].
+    // bindings; when an output dim is padded grow the output init, contraction
+    // result, epilogue and store binding too (the dispatch stays fully
+    // divisible, cropped on host).
     if (paddedExecutables.insert(func.getOperation()).second) {
       growBinding(rewriter, info->lhsArg, info->lhsLoad, lhsPad);
       growBinding(rewriter, info->rhsArg, info->rhsLoad, rhsPad);
       if (padOut) {
-        growMatmulInit(rewriter, *info, mPad, nPad);
-        growOutputStore(rewriter, *info, mPad, nPad);
+        growMatmulInit(rewriter, *info, outPad);
+        // Epilogue inputs loaded from bindings (each binding grown once).
+        DenseSet<BlockArgument> grown;
+        for (auto [in, pad] : llvm::zip_equal(info->epilogueInputs, inputPad))
+          if (in.load && grown.insert(in.arg).second)
+            growBinding(rewriter, in.arg, in.load, pad);
+        // Epilogue inits and results.
+        for (linalg::GenericOp op : info->epilogue) {
+          OpOperand *init = op.getDpsInitOperand(0);
+          auto empty = init->get().getDefiningOp<tensor::EmptyOp>();
+          Type elemType = empty.getType().getElementType();
+          SmallVector<int64_t> shape =
+              shapeOf(op.getMatchingIndexingMap(init), loopsOf(op, true));
+          rewriter.setInsertionPoint(empty);
+          Value newEmpty =
+              rewriter.create<tensor::EmptyOp>(empty.getLoc(), shape, elemType);
+          init->set(newEmpty);
+          if (empty->use_empty()) rewriter.eraseOp(empty);
+          op->getResult(0).setType(RankedTensorType::get(shape, elemType));
+        }
+        Value stored = info->epilogue.empty()
+                           ? info->matmul->getResult(0)
+                           : info->epilogue.back()->getResult(0);
+        growOutputStore(rewriter, *info, stored, storedPad);
       }
       SmallVector<Type> argTypes(llvm::map_range(
           func.getArguments(), [](BlockArgument a) { return a.getType(); }));
@@ -483,24 +648,32 @@ void AMDAIEPadContractionDispatchesPass::runOnOperation() {
       return createPaddingDispatch(rewriter, module, v, shape, hostAffinity,
                                    counter);
     };
-    Value lhs = dispatch.getArguments()[lhsArgNo];
-    Value rhs = dispatch.getArguments()[rhsArgNo];
-    dispatch.getArgumentsMutable().slice(lhsArgNo, 1).assign(pad(lhs, lhsPad));
-    dispatch.getArgumentsMutable().slice(rhsArgNo, 1).assign(pad(rhs, rhsPad));
-    eraseDeadProducers(rewriter, lhs);
-    eraseDeadProducers(rewriter, rhs);
-
-    // Grow this caller's result to [mPad, nPad] and crop it back to [m, n] on
-    // the host with an extract_slice dispatch (handles the inner N dim too).
+    auto padArg = [&](unsigned argNo, ArrayRef<int64_t> shape) {
+      Value v = dispatch.getArguments()[argNo];
+      dispatch.getArgumentsMutable().slice(argNo, 1).assign(pad(v, shape));
+      eraseDeadProducers(rewriter, v);
+    };
+    padArg(lhsArgNo, lhsPad);
+    padArg(rhsArgNo, rhsPad);
     if (padOut) {
-      // The stored element type, the epilogue's when there is one.
+      DenseSet<unsigned> paddedArgs;
+      for (auto [in, inPad] : llvm::zip_equal(info->epilogueInputs, inputPad)) {
+        if (!in.load) continue;
+        unsigned argNo = in.arg.getArgNumber();
+        if (paddedArgs.insert(argNo).second) padArg(argNo, inPad);
+      }
+    }
+
+    // Grow this caller's result to the padded shape and crop it back on the
+    // host with an extract_slice dispatch (handles inner dims too).
+    if (padOut) {
       Value result = dispatch.getResult(0);
-      result.setType(RankedTensorType::get(
-          {mPad, nPad}, getElementTypeOrSelf(result.getType())));
+      Type resultElemType =
+          cast<RankedTensorType>(result.getType()).getElementType();
+      result.setType(RankedTensorType::get(storedPad, resultElemType));
       rewriter.setInsertionPointAfter(dispatch);
-      Value cropped =
-          createCropDispatch(rewriter, module, result, {m, n}, hostAffinity,
-                             counter);
+      Value cropped = createCropDispatch(rewriter, module, result, storedShape,
+                                         hostAffinity, counter);
       result.replaceAllUsesExcept(cropped, cropped.getDefiningOp());
     }
   }

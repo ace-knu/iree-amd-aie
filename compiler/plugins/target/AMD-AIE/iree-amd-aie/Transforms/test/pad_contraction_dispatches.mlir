@@ -1118,3 +1118,263 @@ module {
     util.return %0 : tensor<?x3xf32>
   }
 }
+
+// -----
+
+// A linalg.generic contraction with a batch dim (12 x [197,64] x [64,197], the
+// form of an attention score matmul) is padded like a matmul: M=197 -> 224
+// (num_rows*instrM = 32) and N=197 -> 256 (num_cols*instrN = 64) through the
+// indexing maps; the batch dim stays 12 and K=64 is already divisible. The
+// result is cropped back to [12,197,197].
+
+// CHECK-LABEL: func.func @batch_generic
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<12x224x64xi8>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<12x64x256xi8>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<12x224x256xi32>>
+// CHECK:         linalg.generic
+// CHECK-SAME:      ins(%{{.+}}, %{{.+}} : tensor<12x224x64xi8>, tensor<12x64x256xi8>) outs(%{{.+}} : tensor<12x224x256xi32>)
+// CHECK:       flow.executable private @pad_executable_0
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %{{.+}}, %{{.+}}, offsets = [0, 0, 0], sizes = [12, 197, 64], strides = [1, 1, 1] : tensor<12x197x64xi8> -> !iree_tensor_ext.dispatch.tensor<readwrite:tensor<12x224x64xi8>>
+// CHECK:       flow.executable private @pad_executable_1
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %{{.+}}, %{{.+}}, offsets = [0, 0, 0], sizes = [12, 64, 197], strides = [1, 1, 1] : tensor<12x64x197xi8> -> !iree_tensor_ext.dispatch.tensor<readwrite:tensor<12x64x256xi8>>
+// CHECK:       flow.executable private @crop_executable_2
+// CHECK:         tensor.extract_slice %{{.+}}[0, 0, 0] [12, 197, 197] [1, 1, 1]
+// CHECK-LABEL: util.func public @main_batch_generic
+// CHECK:         flow.dispatch @dispatch_bg::@batch_generic
+// CHECK-SAME:      : (tensor<12x224x64xi8>, tensor<12x64x256xi8>) -> tensor<12x224x256xi32>
+// CHECK:         flow.dispatch @crop_executable_2::@crop_dispatch_2
+// CHECK-SAME:      : (tensor<12x224x256xi32>) -> tensor<12x197x197xi32>
+module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_bg {
+    flow.executable.export public @batch_generic workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @batch_generic(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<12x197x64xi8>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<12x64x197xi8>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<12x197x197xi32>>) {
+        %c0_i32 = arith.constant 0 : i32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [12, 197, 64], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<12x197x64xi8>> -> tensor<12x197x64xi8>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0], sizes = [12, 64, 197], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<12x64x197xi8>> -> tensor<12x64x197xi8>
+        %2 = tensor.empty() : tensor<12x197x197xi32>
+        %3 = linalg.fill ins(%c0_i32 : i32) outs(%2 : tensor<12x197x197xi32>) -> tensor<12x197x197xi32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3) -> (d0, d1, d3)>, affine_map<(d0, d1, d2, d3) -> (d0, d3, d2)>, affine_map<(d0, d1, d2, d3) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction"]} ins(%0, %1 : tensor<12x197x64xi8>, tensor<12x64x197xi8>) outs(%3 : tensor<12x197x197xi32>) {
+        ^bb0(%in: i8, %in_0: i8, %out: i32):
+          %5 = arith.extsi %in : i8 to i32
+          %6 = arith.extsi %in_0 : i8 to i32
+          %7 = arith.muli %5, %6 : i32
+          %8 = arith.addi %out, %7 : i32
+          linalg.yield %8 : i32
+        } -> tensor<12x197x197xi32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0, 0], sizes = [12, 197, 197], strides = [1, 1, 1] : tensor<12x197x197xi32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<12x197x197xi32>>
+        return
+      }
+    }
+  }
+  util.func public @main_batch_generic(%arg0: tensor<12x197x64xi8>, %arg1: tensor<12x64x197xi8>) -> tensor<12x197x197xi32> {
+    %0 = flow.dispatch @dispatch_bg::@batch_generic(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<12x197x64xi8>, tensor<12x64x197xi8>) -> tensor<12x197x197xi32>
+    util.return %0 : tensor<12x197x197xi32>
+  }
+}
+
+// -----
+
+// A linalg.batch_matmul (batch 1, as an ONNX 3-D MatMul lowers to) with M=197:
+// only the LHS is padded on M (-> 224); the batch dim stays 1.
+
+// CHECK-LABEL: func.func @batch_named
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x224x768xi8>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x768x768xi8>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x224x768xi32>>
+// CHECK:         linalg.batch_matmul ins(%{{.+}}, %{{.+}} : tensor<1x224x768xi8>, tensor<1x768x768xi8>) outs(%{{.+}} : tensor<1x224x768xi32>)
+// CHECK:       flow.executable private @pad_executable_0
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %{{.+}}, %{{.+}}, offsets = [0, 0, 0], sizes = [1, 197, 768], strides = [1, 1, 1] : tensor<1x197x768xi8> -> !iree_tensor_ext.dispatch.tensor<readwrite:tensor<1x224x768xi8>>
+// CHECK-NOT:   flow.executable private @pad_executable_1
+// CHECK:       flow.executable private @crop_executable_1
+// CHECK:         tensor.extract_slice %{{.+}}[0, 0, 0] [1, 197, 768] [1, 1, 1]
+module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_bn {
+    flow.executable.export public @batch_named workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @batch_named(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x197x768xi8>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x768x768xi8>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x197x768xi32>>) {
+        %c0_i32 = arith.constant 0 : i32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [1, 197, 768], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x197x768xi8>> -> tensor<1x197x768xi8>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0], sizes = [1, 768, 768], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x768x768xi8>> -> tensor<1x768x768xi8>
+        %2 = tensor.empty() : tensor<1x197x768xi32>
+        %3 = linalg.fill ins(%c0_i32 : i32) outs(%2 : tensor<1x197x768xi32>) -> tensor<1x197x768xi32>
+        %4 = linalg.batch_matmul ins(%0, %1 : tensor<1x197x768xi8>, tensor<1x768x768xi8>) outs(%3 : tensor<1x197x768xi32>) -> tensor<1x197x768xi32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0, 0], sizes = [1, 197, 768], strides = [1, 1, 1] : tensor<1x197x768xi32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<1x197x768xi32>>
+        return
+      }
+    }
+  }
+  util.func public @main_batch_named(%arg0: tensor<1x197x768xi8>, %arg1: tensor<1x768x768xi8>) -> tensor<1x197x768xi32> {
+    %0 = flow.dispatch @dispatch_bn::@batch_named(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<1x197x768xi8>, tensor<1x768x768xi8>) -> tensor<1x197x768xi32>
+    util.return %0 : tensor<1x197x768xi32>
+  }
+}
+
+// -----
+
+// A contraction with a fused elementwise epilogue (as root placement fuses
+// it): the i32 result plus a bias [N] and a residual [M, N], written
+// transposed as [N, M] f32. M=196 is padded to 224 through the whole chain:
+// the contraction result, the epilogue init/result and the store grow, the
+// residual binding grows on M and is zero-padded on the host like the LHS,
+// the bias (indexed by N only) is left alone, and the transposed result
+// [128, 224] is cropped back to [128, 196].
+
+// CHECK-LABEL: func.func @matmul_epilogue
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<224x64xi8>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<readonly:tensor<128xf32>>
+// CHECK-SAME:    %arg3: !iree_tensor_ext.dispatch.tensor<readonly:tensor<224x128xf32>>
+// CHECK-SAME:    %arg4: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<128x224xf32>>
+// CHECK:         %[[MM:.+]] = linalg.matmul {{.*}} -> tensor<224x128xi32>
+// CHECK:         %[[EMPTY:.+]] = tensor.empty() : tensor<128x224xf32>
+// CHECK:         %[[EPI:.+]] = linalg.generic {{.*}} ins(%[[MM]], %{{.+}}, %{{.+}} : tensor<224x128xi32>, tensor<128xf32>, tensor<224x128xf32>) outs(%[[EMPTY]] : tensor<128x224xf32>)
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %[[EPI]], %arg4, offsets = [0, 0], sizes = [128, 224]
+
+// CHECK-LABEL: util.func public @main_epilogue
+// CHECK:         %[[LPAD:.+]] = flow.dispatch @pad_executable_{{[0-9]+}}::@pad_dispatch_{{[0-9]+}}(%arg0, %{{[a-z0-9_]+}})
+// CHECK-SAME:      : (tensor<196x64xi8>, tensor<224x64xi8>) -> %{{.+}}
+// CHECK:         %[[RPAD:.+]] = flow.dispatch @pad_executable_{{[0-9]+}}::@pad_dispatch_{{[0-9]+}}(%arg3, %{{[a-z0-9_]+}})
+// CHECK-SAME:      : (tensor<196x128xf32>, tensor<224x128xf32>) -> %{{.+}}
+// CHECK:         %[[R:.+]] = flow.dispatch @dispatch_e::@matmul_epilogue(%[[LPAD]], %arg1, %arg2, %[[RPAD]])
+// CHECK-SAME:      : (tensor<224x64xi8>, tensor<64x128xi8>, tensor<128xf32>, tensor<224x128xf32>) -> tensor<128x224xf32>
+// CHECK:         flow.dispatch @crop_executable_{{[0-9]+}}::@crop_dispatch_{{[0-9]+}}(%[[R]])
+// CHECK-SAME:      : (tensor<128x224xf32>) -> tensor<128x196xf32>
+#id = affine_map<(d0, d1) -> (d0, d1)>
+#n = affine_map<(d0, d1) -> (d1)>
+#t = affine_map<(d0, d1) -> (d1, d0)>
+module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_e {
+    flow.executable.export public @matmul_epilogue workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @matmul_epilogue(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xi8>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xi8>>, %arg2: !iree_tensor_ext.dispatch.tensor<readonly:tensor<128xf32>>, %arg3: !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x128xf32>>, %arg4: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<128x196xf32>>) {
+        %c0_i32 = arith.constant 0 : i32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [196, 64], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xi8>> -> tensor<196x64xi8>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [64, 128], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xi8>> -> tensor<64x128xi8>
+        %2 = iree_tensor_ext.dispatch.tensor.load %arg2, offsets = [0], sizes = [128], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<128xf32>> -> tensor<128xf32>
+        %3 = iree_tensor_ext.dispatch.tensor.load %arg3, offsets = [0, 0], sizes = [196, 128], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x128xf32>> -> tensor<196x128xf32>
+        %4 = tensor.empty() : tensor<196x128xi32>
+        %5 = linalg.fill ins(%c0_i32 : i32) outs(%4 : tensor<196x128xi32>) -> tensor<196x128xi32>
+        %6 = linalg.matmul ins(%0, %1 : tensor<196x64xi8>, tensor<64x128xi8>) outs(%5 : tensor<196x128xi32>) -> tensor<196x128xi32>
+        %7 = tensor.empty() : tensor<128x196xf32>
+        %8 = linalg.generic {indexing_maps = [#id, #n, #id, #t], iterator_types = ["parallel", "parallel"]} ins(%6, %2, %3 : tensor<196x128xi32>, tensor<128xf32>, tensor<196x128xf32>) outs(%7 : tensor<128x196xf32>) {
+        ^bb0(%in: i32, %b: f32, %r: f32, %out: f32):
+          %9 = arith.sitofp %in : i32 to f32
+          %10 = arith.addf %9, %b : f32
+          %11 = arith.addf %10, %r : f32
+          linalg.yield %11 : f32
+        } -> tensor<128x196xf32>
+        iree_tensor_ext.dispatch.tensor.store %8, %arg4, offsets = [0, 0], sizes = [128, 196], strides = [1, 1] : tensor<128x196xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<128x196xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main_epilogue(%arg0: tensor<196x64xi8>, %arg1: tensor<64x128xi8>, %arg2: tensor<128xf32>, %arg3: tensor<196x128xf32>) -> tensor<128x196xf32> {
+    %0 = flow.dispatch @dispatch_e::@matmul_epilogue(%arg0, %arg1, %arg2, %arg3) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<196x64xi8>, tensor<64x128xi8>, tensor<128xf32>, tensor<196x128xf32>) -> tensor<128x196xf32>
+    util.return %0 : tensor<128x196xf32>
+  }
+}
+
+// -----
+
+// The same, but the epilogue's [M, N] input is a constant inside the
+// dispatch: it cannot be padded on the host, so the dispatch is left alone.
+
+// CHECK-LABEL: func.func @matmul_epilogue_const
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xi8>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<196x128xf32>>
+// CHECK-NOT:   pad_executable
+// CHECK-LABEL: util.func public @main_epilogue_const
+// CHECK:         flow.dispatch @dispatch_c::@matmul_epilogue_const(%arg0, %arg1)
+// CHECK-SAME:      : (tensor<196x64xi8>, tensor<64x128xi8>) -> tensor<196x128xf32>
+#id2 = affine_map<(d0, d1) -> (d0, d1)>
+module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_c {
+    flow.executable.export public @matmul_epilogue_const workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @matmul_epilogue_const(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xi8>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xi8>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<196x128xf32>>) {
+        %c0_i32 = arith.constant 0 : i32
+        %cst = arith.constant dense<1.0> : tensor<196x128xf32>
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [196, 64], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xi8>> -> tensor<196x64xi8>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [64, 128], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xi8>> -> tensor<64x128xi8>
+        %4 = tensor.empty() : tensor<196x128xi32>
+        %5 = linalg.fill ins(%c0_i32 : i32) outs(%4 : tensor<196x128xi32>) -> tensor<196x128xi32>
+        %6 = linalg.matmul ins(%0, %1 : tensor<196x64xi8>, tensor<64x128xi8>) outs(%5 : tensor<196x128xi32>) -> tensor<196x128xi32>
+        %7 = tensor.empty() : tensor<196x128xf32>
+        %8 = linalg.generic {indexing_maps = [#id2, #id2, #id2], iterator_types = ["parallel", "parallel"]} ins(%6, %cst : tensor<196x128xi32>, tensor<196x128xf32>) outs(%7 : tensor<196x128xf32>) {
+        ^bb0(%in: i32, %c: f32, %out: f32):
+          %9 = arith.sitofp %in : i32 to f32
+          %10 = arith.addf %9, %c : f32
+          linalg.yield %10 : f32
+        } -> tensor<196x128xf32>
+        iree_tensor_ext.dispatch.tensor.store %8, %arg2, offsets = [0, 0], sizes = [196, 128], strides = [1, 1] : tensor<196x128xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<196x128xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main_epilogue_const(%arg0: tensor<196x64xi8>, %arg1: tensor<64x128xi8>) -> tensor<196x128xf32> {
+    %0 = flow.dispatch @dispatch_c::@matmul_epilogue_const(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<196x64xi8>, tensor<64x128xi8>) -> tensor<196x128xf32>
+    util.return %0 : tensor<196x128xf32>
+  }
+}
+
+// -----
+
+// The epilogue's init is the same `tensor.empty` as the contraction's fill
+// (same type, CSE'd): both inits grow, the shared empty is dropped once unused.
+
+// CHECK-LABEL: func.func @matmul_epilogue_shared_empty
+// CHECK:         %[[MM:.+]] = linalg.matmul {{.*}} -> tensor<224x128xf32>
+// CHECK:         %[[EPI:.+]] = linalg.generic {{.*}} ins(%[[MM]] : tensor<224x128xf32>) outs(%{{.+}} : tensor<224x128xf32>)
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %[[EPI]], %arg2, offsets = [0, 0], sizes = [224, 128]
+#id3 = affine_map<(d0, d1) -> (d0, d1)>
+module attributes {stream.affinity.default = #hal.device.affinity<@npu>} {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_s {
+    flow.executable.export public @matmul_epilogue_shared_empty workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @matmul_epilogue_shared_empty(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<196x128xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [196, 64], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<196x64xbf16>> -> tensor<196x64xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [64, 128], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x128xbf16>> -> tensor<64x128xbf16>
+        %2 = tensor.empty() : tensor<196x128xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<196x128xf32>) -> tensor<196x128xf32>
+        %4 = linalg.matmul ins(%0, %1 : tensor<196x64xbf16>, tensor<64x128xbf16>) outs(%3 : tensor<196x128xf32>) -> tensor<196x128xf32>
+        %5 = linalg.generic {indexing_maps = [#id3, #id3], iterator_types = ["parallel", "parallel"]} ins(%4 : tensor<196x128xf32>) outs(%2 : tensor<196x128xf32>) {
+        ^bb0(%in: f32, %out: f32):
+          %6 = arith.maximumf %in, %cst : f32
+          linalg.yield %6 : f32
+        } -> tensor<196x128xf32>
+        iree_tensor_ext.dispatch.tensor.store %5, %arg2, offsets = [0, 0], sizes = [196, 128], strides = [1, 1] : tensor<196x128xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<196x128xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main_shared(%arg0: tensor<196x64xbf16>, %arg1: tensor<64x128xbf16>) -> tensor<196x128xf32> {
+    %0 = flow.dispatch @dispatch_s::@matmul_epilogue_shared_empty(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<196x64xbf16>, tensor<64x128xbf16>) -> tensor<196x128xf32>
+    util.return %0 : tensor<196x128xf32>
+  }
+}
