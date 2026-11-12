@@ -102,12 +102,14 @@ void AMDAIELowerExecutableTargetPass::runOnOperation() {
         }
       } else if (useTilePipeline == TilePassPipeline::PackPeelPipeline) {
         addPackPeelBasedPassPipeline(executableLoweringPipeline,
-                                     TilePassPipeline::PackPeelPipeline);
+                                     TilePassPipeline::PackPeelPipeline,
+                                     useLowerToAIEPipeline);
       } else if (useTilePipeline ==
                  TilePassPipeline::PackPeel4LevelTilingPipeline) {
         addPackPeel4LevelTilingBasedPassPipeline(
             executableLoweringPipeline,
-            TilePassPipeline::PackPeel4LevelTilingPipeline, getRootOp(funcOp));
+            TilePassPipeline::PackPeel4LevelTilingPipeline, getRootOp(funcOp),
+            useLowerToAIEPipeline);
       } else if (useTilePipeline == TilePassPipeline::ConvDecomposePipeline) {
         addConvDecomposePassPipeline(executableLoweringPipeline,
                                      TilePassPipeline::ConvDecomposePipeline);

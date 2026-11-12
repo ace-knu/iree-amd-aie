@@ -39,7 +39,8 @@ enum class BufferizeOperand {
   LinalgInputOutput,
   LinalgInput,
   LinalgOutput,
-  PackOrCopyInput
+  PackOrCopyInput,
+  DispatchResult
 };
 
 /// Enum for hardware mapping attributes.

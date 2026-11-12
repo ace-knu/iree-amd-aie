@@ -4,6 +4,7 @@
 // RUN: iree-opt --pass-pipeline='builtin.module(func.func(iree-amdaie-bufferize-to-allocation{memory-space=1 bufferize-operand=pack-or-copy-input input-depth=2}))' --split-input-file %s | FileCheck %s --check-prefix=PACK-INPUT
 // RUN: iree-opt --pass-pipeline='builtin.module(func.func(iree-amdaie-bufferize-to-allocation{memory-space=2 bufferize-elementwise=true bufferize-operand=linalg-input}))' --split-input-file %s | FileCheck %s --check-prefix=ELEMENTWISE-INPUT
 // RUN: iree-opt --pass-pipeline='builtin.module(func.func(iree-amdaie-bufferize-to-allocation{memory-space=2 bufferize-elementwise=true bufferize-operand=linalg-input-output}))' --split-input-file %s | FileCheck %s --check-prefix=ELEMENTWISE-INPUT-OUTPUT
+// RUN: iree-opt --pass-pipeline='builtin.module(func.func(iree-amdaie-bufferize-to-allocation{memory-space=1 bufferize-operand=dispatch-result}))' --split-input-file %s | FileCheck %s --check-prefix=DISPATCH-RESULT
 
 #map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d3, d5, d6, d8)>
 #map1 = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d2, d1, d5, d4, d7, d8)>
@@ -91,6 +92,17 @@ func.func @matmul_static(%arg0 : tensor<1024x2048xi32>, %arg1 : tensor<2048x512x
 // PACK-INPUT:      linalg.fill
 // PACK-INPUT:      linalg.generic
 
+
+// The contraction computes the dispatch result: its output is promoted.
+// DISPATCH-RESULT-LABEL: @matmul_static
+// DISPATCH-RESULT:         memref.alloc() : memref<16x8x16x8x4x8xi32, 1 : i32>
+// DISPATCH-RESULT:         bufferization.to_tensor
+// DISPATCH-RESULT:         linalg.fill
+// DISPATCH-RESULT-NOT:     memref.alloc
+// DISPATCH-RESULT:         linalg.generic
+// DISPATCH-RESULT-NOT:     memref.alloc
+// DISPATCH-RESULT:         linalg.unpack
+
 // -----
 
 #map = affine_map<(d0, d1, d2, d3, d4, d5, d6, d7, d8) -> (d0, d2, d5, d3, d6, d8)>
@@ -171,3 +183,19 @@ func.func @matmul_elementwise(%arg0: tensor<1024x512xi8>, %arg1: tensor<512x1024
 // ELEMENTWISE-INPUT-OUTPUT:          bufferization.to_tensor
 // ELEMENTWISE-INPUT-OUTPUT:          linalg.pack
 // ELEMENTWISE-INPUT-OUTPUT:          linalg.generic
+
+// The fused elementwise op computes the dispatch result: only its output is
+// promoted, the contraction accumulator stays unallocated.
+// DISPATCH-RESULT-LABEL: @matmul_elementwise
+// DISPATCH-RESULT-NOT:     memref.alloc
+// DISPATCH-RESULT:         linalg.fill
+// DISPATCH-RESULT-NOT:     memref.alloc
+// DISPATCH-RESULT:         linalg.generic
+// DISPATCH-RESULT:         memref.alloc() : memref<1x1x8x16x4x8xi32, 1 : i32>
+// DISPATCH-RESULT:         bufferization.to_tensor
+// DISPATCH-RESULT:         linalg.pack
+// DISPATCH-RESULT-NOT:     memref.alloc
+// DISPATCH-RESULT:         linalg.generic
+// DISPATCH-RESULT-NOT:     memref.alloc
+// DISPATCH-RESULT:         linalg.unpack
+

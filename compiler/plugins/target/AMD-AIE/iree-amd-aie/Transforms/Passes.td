@@ -293,7 +293,9 @@ def AMDAIEBufferizeToAllocation :
         clEnumValN(mlir::iree_compiler::AMDAIE::BufferizeOperand::LinalgOutput, "linalg-output",
                    "Create new allocations for output of a linalg op."),
         clEnumValN(mlir::iree_compiler::AMDAIE::BufferizeOperand::PackOrCopyInput, "pack-or-copy-input",
-                   "Create new allocations for operands from the pack or copy op inputs of a linalg op.")
+                   "Create new allocations for operands from the pack or copy op inputs of a linalg op."),
+        clEnumValN(mlir::iree_compiler::AMDAIE::BufferizeOperand::DispatchResult, "dispatch-result",
+                   "Create new allocations for the outputs of the ops that produce the dispatch results, whatever their kind.")
     )}]>,
     Option<"inputDepth", "input-depth", "int64_t", /*default=*/"1",
       "Set the depth of the pack/copy operands to look for. Default is `1` to operate"
@@ -741,7 +743,17 @@ def AMDAIELowerExecutableTarget :
                    "Use the copy based lowering strategy for elementwise or reduction ops")
       )}]>,
     Option<"enableVectorizationPasses", "enable-vectorization-passes", "bool", /*default=*/"true",
-            "Enable/disable vectorization.">
+            "Enable/disable vectorization.">,
+    Option<"useLowerToAIEPipeline", "use-lower-to-aie-pipeline",
+      "mlir::iree_compiler::AMDAIE::LowerToAIEPassPipeline",
+      /*default=*/"mlir::iree_compiler::AMDAIE::LowerToAIEPassPipeline::ObjectFifo",
+      "Lowering pass pipeline that follows (some tiling steps depend on it)",
+      [{::llvm::cl::values(
+        clEnumValN(mlir::iree_compiler::AMDAIE::LowerToAIEPassPipeline::ObjectFifo, "objectFifo",
+                   "Use the IREE lowering to objectFifos"),
+        clEnumValN(mlir::iree_compiler::AMDAIE::LowerToAIEPassPipeline::AIR, "air",
+                   "Use the IREE lowering through AIR")
+      )}]>
   ];
 }
 

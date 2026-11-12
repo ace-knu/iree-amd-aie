@@ -32,3 +32,24 @@ func.func @matmul_truncf_bf16(%lhs: tensor<128x256xbf16>, %rhs: tensor<256x128xb
   %cast = arith.truncf %res : tensor<128x128xf32> to tensor<128x128xbf16>
   return %cast : tensor<128x128xbf16>
 }
+
+// -----
+
+// A contraction with a batch dim and a fused elementwise consumer: the
+// consumer's output (the dispatch result) packs to 5-D and has to be placed
+// in shared memory explicitly (the bufferization fallback only shares 4-D
+// buffers).
+// CHECK-LABEL: hal.executable.export public @batch_matmul_trunci_dispatch_0
+// CHECK:       aie.device(npu1_4col) {
+// CHECK:       {npu_instructions =
+// CHECK-SAME:   runtime_sequence_name = "batch_matmul_trunci_dispatch_0
+func.func @batch_matmul_trunci(%lhs: tensor<1x128x256xi8>, %rhs: tensor<1x256x128xi8>) -> tensor<1x128x128xi8>
+{
+  %c0 = arith.constant 0 : i32
+  %0 = tensor.empty() : tensor<1x128x128xi32>
+  %1 = linalg.fill ins(%c0 : i32) outs(%0 : tensor<1x128x128xi32>) -> tensor<1x128x128xi32>
+  %res = linalg.batch_matmul ins(%lhs, %rhs: tensor<1x128x256xi8>, tensor<1x256x128xi8>)
+                    outs(%1: tensor<1x128x128xi32>) -> tensor<1x128x128xi32>
+  %cast = arith.trunci %res : tensor<1x128x128xi32> to tensor<1x128x128xi8>
+  return %cast : tensor<1x128x128xi8>
+}

@@ -174,7 +174,8 @@ void addPeelAndFusePasses(OpPassManager &funcPassManager) {
 }
 
 void addPackPeelBasedPassPipeline(OpPassManager &funcPassManager,
-                                  TilePassPipeline useTilePipeline) {
+                                  TilePassPipeline useTilePipeline,
+                                  LowerToAIEPassPipeline useLowerToAIEPipeline) {
   // First level tiling using scf.forall
   {
     AMDAIETileAndFuseOptions tileFuseOptions;
@@ -199,11 +200,21 @@ void addPackPeelBasedPassPipeline(OpPassManager &funcPassManager,
   funcPassManager.addPass(createCanonicalizerPass());
   funcPassManager.addPass(createCSEPass());
 
-  // Promote the matmul output to shared memory
+  // Promote the dispatch result to shared memory: the output of the op that
+  // computes it, which every core computes a tile of and the final unpack
+  // gathers and writes out. That is the contraction output, or the output of
+  // the elementwise op fused after it, whatever the op is; a value the cores
+  // only consume (the contraction accumulator under a fused elementwise op)
+  // gets no shared buffer. The AIR lowering handles a fused elementwise output
+  // itself and cannot lower that buffer, so it keeps promoting the
+  // contraction output.
   {
     AMDAIEBufferizeToAllocationOptions bufferizeOptions;
     bufferizeOptions.memorySpace = 1;
-    bufferizeOptions.bufferizeOperand = BufferizeOperand::LinalgOutput;
+    bufferizeOptions.bufferizeOperand =
+        useLowerToAIEPipeline == LowerToAIEPassPipeline::ObjectFifo
+            ? BufferizeOperand::DispatchResult
+            : BufferizeOperand::LinalgOutput;
     funcPassManager.addPass(
         createAMDAIEBufferizeToAllocationPass(bufferizeOptions));
   }
@@ -524,9 +535,9 @@ void addPoolPassPipeline(OpPassManager &funcPassManager) {
   funcPassManager.addPass(arith::createArithExpandOpsPass());
 }
 
-void addPackPeel4LevelTilingBasedPassPipeline(OpPassManager &funcPassManager,
-                                              TilePassPipeline useTilePipeline,
-                                              Operation *rootOp) {
+void addPackPeel4LevelTilingBasedPassPipeline(
+    OpPassManager &funcPassManager, TilePassPipeline useTilePipeline,
+    Operation *rootOp, LowerToAIEPassPipeline useLowerToAIEPipeline) {
   // Check if the root op is a 4D matmul-like operation.
   auto linalgRootOp = dyn_cast<linalg::LinalgOp>(rootOp);
   bool is4DMatmulOp = is4DMatmulLikeOp(linalgRootOp);
@@ -587,11 +598,21 @@ void addPackPeel4LevelTilingBasedPassPipeline(OpPassManager &funcPassManager,
     funcPassManager.addPass(createCSEPass());
   }
 
-  // Promote the matmul output to shared memory
+  // Promote the dispatch result to shared memory: the output of the op that
+  // computes it, which every core computes a tile of and the final unpack
+  // gathers and writes out. That is the contraction output, or the output of
+  // the elementwise op fused after it, whatever the op is; a value the cores
+  // only consume (the contraction accumulator under a fused elementwise op)
+  // gets no shared buffer. The AIR lowering handles a fused elementwise output
+  // itself and cannot lower that buffer, so it keeps promoting the
+  // contraction output.
   {
     AMDAIEBufferizeToAllocationOptions bufferizeOptions;
     bufferizeOptions.memorySpace = 1;
-    bufferizeOptions.bufferizeOperand = BufferizeOperand::LinalgOutput;
+    bufferizeOptions.bufferizeOperand =
+        useLowerToAIEPipeline == LowerToAIEPassPipeline::ObjectFifo
+            ? BufferizeOperand::DispatchResult
+            : BufferizeOperand::LinalgOutput;
     funcPassManager.addPass(
         createAMDAIEBufferizeToAllocationPass(bufferizeOptions));
   }
@@ -923,6 +944,7 @@ void buildAMDAIETransformPassPipeline(
     AMDAIELowerExecutableTargetOptions options;
     options.useTilePipeline = useTilePipeline;
     options.enableVectorizationPasses = enableVectorizationPasses;
+    options.useLowerToAIEPipeline = useLowerToAIEPipeline;
     funcPassManager.addPass(
         [&]() { return createAMDAIELowerExecutableTargetPass(options); });
   }

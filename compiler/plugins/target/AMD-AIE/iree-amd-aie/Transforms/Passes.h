@@ -50,13 +50,14 @@ void buildAMDAIETransformPassPipeline(
 
 /// Populates passes needed to lower the IR via a Pack-Peel based approach.
 void addPackPeelBasedPassPipeline(OpPassManager &passManager,
-                                  TilePassPipeline useTilePipeline);
+                                  TilePassPipeline useTilePipeline,
+                                  LowerToAIEPassPipeline useLowerToAIEPipeline);
 
 /// Populates passes needed to lower the IR via a Pack-Peel based approach with
 /// 4 levels of tiling.
-void addPackPeel4LevelTilingBasedPassPipeline(OpPassManager &passManager,
-                                              TilePassPipeline useTilePipeline,
-                                              Operation *rootOp);
+void addPackPeel4LevelTilingBasedPassPipeline(
+    OpPassManager &passManager, TilePassPipeline useTilePipeline,
+    Operation *rootOp, LowerToAIEPassPipeline useLowerToAIEPipeline);
 
 /// Populates passes needed to lower the IR via a Conv-Decompose based approach.
 void addConvDecomposePassPipeline(OpPassManager &passManager,

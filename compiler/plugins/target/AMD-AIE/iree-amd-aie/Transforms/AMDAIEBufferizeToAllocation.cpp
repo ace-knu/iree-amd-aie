@@ -7,9 +7,12 @@
 #include "iree-amd-aie/IR/AMDAIEAttrs.h"
 #include "iree-amd-aie/Transforms/Passes.h"
 #include "iree-amd-aie/Transforms/Utils/AMDAIEUtils.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Iterators.h"
 #include "mlir/Pass/Pass.h"
 
@@ -133,6 +136,62 @@ static FailureOr<SmallVector<Value>> getOperandsToBufferize(
   }
 }
 
+/// Returns the outputs (destination operands) of the ops that produce the
+/// dispatch results. A dispatch result is a value the function writes to an
+/// output binding (or returns). It is traced back through the tiling loops
+/// (`scf.forall`, via the slice each iteration inserts) and the ops that only
+/// move it (unpacks that gather and relayout it, copies into the slice of the
+/// output), to the op that computes it. That op is the
+/// last one every core computes a tile of, and its output is what is gathered
+/// from all cores and leaves the device. Values it consumes, such as a
+/// contraction accumulator under a fused elementwise op, stay with the cores.
+/// The kind of the op does not matter.
+static SmallVector<Value> getDispatchResultOutputs(
+    mlir::FunctionOpInterface funcOp) {
+  SmallVector<Value> worklist;
+  funcOp.walk([&](IREE::TensorExt::DispatchTensorStoreOp storeOp) {
+    worklist.push_back(storeOp.getValue());
+  });
+  funcOp.walk([&](Operation *op) {
+    if (!op->hasTrait<OpTrait::ReturnLike>() ||
+        op->getParentOp() != funcOp.getOperation())
+      return;
+    for (Value value : op->getOperands())
+      if (isa<RankedTensorType>(value.getType())) worklist.push_back(value);
+  });
+  llvm::SetVector<Value> outputs;
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    if (auto forallOp = value.getDefiningOp<scf::ForallOp>()) {
+      BlockArgument sharedOut =
+          forallOp.getTiedBlockArgument(cast<OpResult>(value));
+      for (Operation *user : sharedOut.getUsers()) {
+        auto insertOp = dyn_cast<tensor::ParallelInsertSliceOp>(user);
+        if (insertOp && insertOp.getDest() == sharedOut)
+          worklist.push_back(insertOp.getSource());
+      }
+      continue;
+    }
+    if (auto unPackOp = value.getDefiningOp<linalg::UnPackOp>()) {
+      worklist.push_back(unPackOp.getSource());
+      continue;
+    }
+    // A copy into the output's slice (e.g. a contraction on operands that are
+    // already packed, with no unpack): its destination is part of the whole
+    // output, so promoting it would put the whole output in shared memory.
+    if (auto copyOp = value.getDefiningOp<linalg::CopyOp>()) {
+      worklist.push_back(copyOp.getInputs()[0]);
+      continue;
+    }
+    // Anything else that is not computed here (a load of an input, a block
+    // argument) needs no allocation.
+    auto dstStyleOp = value.getDefiningOp<DestinationStyleOpInterface>();
+    if (!dstStyleOp) continue;
+    outputs.insert(dstStyleOp.getTiedOpOperand(cast<OpResult>(value))->get());
+  }
+  return outputs.takeVector();
+}
+
 /// Utility to create and return AMDAIEMemSpaceAttr with a given integer
 /// `memorySpace`.
 static AMDAIEMemSpaceAttr getMemorySpaceAttr(RewriterBase &rewriter,
@@ -171,11 +230,49 @@ class AMDAIEBufferizeToAllocationPass
         .insert<bufferization::BufferizationDialect, linalg::LinalgDialect>();
   }
   void runOnOperation() override;
+
+ private:
+  /// Bufferizes each of `operands` into a new allocation in `memorySpace`,
+  /// reporting a failure on `errorOp`.
+  LogicalResult bufferizeOperands(RewriterBase &rewriter,
+                                  ArrayRef<Value> operands, Operation *errorOp);
 };
+
+LogicalResult AMDAIEBufferizeToAllocationPass::bufferizeOperands(
+    RewriterBase &rewriter, ArrayRef<Value> operands, Operation *errorOp) {
+  for (Value operand : operands) {
+    AMDAIEMemSpaceAttr memorySpaceAttr =
+        getMemorySpaceAttr(rewriter, memorySpace);
+    Operation *definingOp = operand.getDefiningOp();
+    if (!definingOp)
+      return errorOp->emitOpError("failed bufferizing to allocations");
+    rewriter.setInsertionPointAfter(definingOp);
+    // An elementwise op's own output is usually a bare tensor.empty, which
+    // has no destination operand to bufferize. It is an uninitialized
+    // tensor, like bufferization.alloc_tensor, which can be bufferized to an
+    // allocation directly.
+    if (auto emptyOp = dyn_cast<tensor::EmptyOp>(definingOp)) {
+      rewriter.setInsertionPoint(emptyOp);
+      definingOp = rewriter.replaceOpWithNewOp<bufferization::AllocTensorOp>(
+          emptyOp, emptyOp.getType(), emptyOp.getDynamicSizes());
+    }
+    if (failed(applyBufferizeToAllocation(rewriter, definingOp,
+                                          memorySpaceAttr)))
+      return errorOp->emitOpError("failed bufferizing to allocations");
+  }
+  return success();
+}
 
 void AMDAIEBufferizeToAllocationPass::runOnOperation() {
   MLIRContext *context = &getContext();
   mlir::FunctionOpInterface funcOp = getOperation();
+  IRRewriter rewriter(context);
+  if (bufferizeOperand == BufferizeOperand::DispatchResult) {
+    if (failed(bufferizeOperands(rewriter, getDispatchResultOutputs(funcOp),
+                                 funcOp)))
+      return signalPassFailure();
+    return;
+  }
   SmallVector<Operation *> targetOps;
   funcOp->walk<WalkOrder::PostOrder, ReverseIterator>([&](Operation *op) {
     if (auto linalgOp = dyn_cast<linalg::LinalgOp>(op)) {
@@ -212,7 +309,6 @@ void AMDAIEBufferizeToAllocationPass::runOnOperation() {
     return signalPassFailure();
   }
 
-  IRRewriter rewriter(context);
   for (Operation *targetOp : targetOps) {
     // Find the producer ops for the target op, and bufferizes them in new
     // allocations.
@@ -222,20 +318,15 @@ void AMDAIEBufferizeToAllocationPass::runOnOperation() {
       targetOp->emitOpError("could not fetch operands to bufferize");
       return signalPassFailure();
     }
-    for (auto operand : *operandsToBufferize) {
-      // An input with no defined contents (a pooling window `tensor.empty`) is
-      // not staged through any memory level; comprehensive bufferization
-      // later gives it a local allocation where it is used.
-      if (isUndefinedTensor(operand)) continue;
-      AMDAIEMemSpaceAttr memorySpaceAttr =
-          getMemorySpaceAttr(rewriter, memorySpace);
-      rewriter.setInsertionPointAfter(operand.getDefiningOp());
-      if (failed(applyBufferizeToAllocation(rewriter, operand.getDefiningOp(),
-                                            memorySpaceAttr))) {
-        targetOp->emitOpError("failed bufferizing to allocations");
-        return signalPassFailure();
-      }
-    }
+    // An input with no defined contents (a pooling window `tensor.empty`) is
+    // not staged through any memory level; comprehensive bufferization later
+    // gives it a local allocation where it is used.
+    SmallVector<Value> operands =
+        llvm::filter_to_vector(*operandsToBufferize, [](Value operand) {
+          return !isUndefinedTensor(operand);
+        });
+    if (failed(bufferizeOperands(rewriter, operands, targetOp)))
+      return signalPassFailure();
   }
 }
 
