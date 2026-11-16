@@ -188,7 +188,14 @@ def AMDAIEPlanColumns :
     Option<"widths", "widths", "std::string", /*default=*/"\"\"",
       "Experiment: comma-separated column count per design, in order of first "
       "dispatch; the designs fill the array in that order and start a new PDI "
-      "group at column 0 when the next one does not fit. Overrides widen.">
+      "group at column 0 when the next one does not fit. Overrides widen.">,
+    Option<"autoPlan", "auto", "bool", /*default=*/"false",
+      "Choose widths and PDI groups with the cost function (measured table or "
+      "roofline, reload per group entry, DP over contiguous groups). "
+      "Overrides widen; widths overrides it.">,
+    Option<"costTable", "cost-table", "std::string", /*default=*/"\"\"",
+      "Comma-separated JSON files of measured steady times per MxKxN and "
+      "width, used by auto before the roofline.">
   ];
 }
 

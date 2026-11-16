@@ -99,6 +99,8 @@ struct AMDAIEOptions {
   bool mergePdis{false};
   bool mergePdisWiden{false};
   std::string mergePdisWidths;
+  bool mergePdisAuto{false};
+  std::string mergePdisCostTable;
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -438,6 +440,20 @@ struct AMDAIEOptions {
             "count per NPU design in order of first dispatch. The designs fill "
             "the array in that order; one that does not fit starts a new PDI "
             "group at column 0. Overrides --iree-amdaie-merge-pdis-widen."));
+
+    binder.opt<bool>(
+        "iree-amdaie-merge-pdis-auto", mergePdisAuto, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-merge-pdis: choose each design's columns and "
+            "the PDI groups with the cost function (docs/2026-11-16_npu_fixed_"
+            "cost_and_cost_function.md). Overrides -widen."));
+
+    binder.opt<std::string>(
+        "iree-amdaie-cost-table", mergePdisCostTable, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Comma-separated JSON files of measured steady dispatch times "
+            "(arrays of {m, k, n, \"1\", \"2\", \"4\", \"8\"} in ms) used by "
+            "--iree-amdaie-merge-pdis-auto before its roofline estimate."));
 
     binder.opt<bool>(
         "iree-amdaie-matmul-elementwise-fusion", matmulElementwiseFusion,

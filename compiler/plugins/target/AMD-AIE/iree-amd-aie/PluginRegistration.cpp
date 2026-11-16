@@ -160,6 +160,8 @@ struct AMDAIESession
       AMDAIE::AMDAIEPlanColumnsOptions planOptions;
       planOptions.widen = options.mergePdisWiden;
       planOptions.widths = options.mergePdisWidths;
+      planOptions.autoPlan = options.mergePdisAuto;
+      planOptions.costTable = options.mergePdisCostTable;
       passManager.addPass(AMDAIE::createAMDAIEPlanColumnsPass(planOptions));
     }
   }
