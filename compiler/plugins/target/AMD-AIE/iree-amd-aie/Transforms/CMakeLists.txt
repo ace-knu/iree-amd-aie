@@ -47,6 +47,8 @@ iree_cc_library(
     "AMDAIEAcquireReleaseToUseLock.cpp"
     "AMDAIEAnnotateInputDevices.cpp"
     "AMDAIEAnnotateRootDevices.cpp"
+    "AMDAIEPlanColumns.cpp"
+    "AMDAIEShiftColumns.cpp"
     "AMDAIEExpandFloatMinMax.cpp"
     "AMDAIEExpandRoundEven.cpp"
     "AMDAIEIntegerRequantization.cpp"

@@ -1614,6 +1614,56 @@ LogicalResult generateControlPackets(
   return success();
 }
 
+LogicalResult generateMergedPDI(const std::string &outputPath,
+                                ArrayRef<std::string> designDirs,
+                                const std::string &tempDir) {
+  std::string errorMessage;
+  Path designBifFile = Path(tempDir) / "merged_design.bif";
+  {
+    auto designBifOut = openOutputFile(designBifFile.string(), &errorMessage);
+    if (!designBifOut) {
+      llvm::errs() << "failed to open merged_design.bif because: "
+                   << errorMessage;
+      return failure();
+    }
+    designBifOut->os() << "all:\n"
+                       << "{\n"
+                       << "  id_code = 0x14ca8093\n"
+                       << "  extended_id_code = 0x01\n"
+                       << "  image\n"
+                       << "  {\n"
+                       << "    name=aie_image, id=0x1c000000\n"
+                       << "    { type=cdo\n";
+    // Each design keeps its own files in the order generatePDI uses (the
+    // order matters within a design). Separate files, not concatenated ones:
+    // bootgen aligns each file, which the CDO DMA writes rely on.
+    for (const std::string &dir : designDirs) {
+      for (const char *name : {"aie_cdo_elfs.bin", "aie_cdo_init.bin",
+                               "aie_cdo_switches.bin", "aie_cdo_enable.bin"})
+        designBifOut->os() << "      file=" << (Path(dir) / name).string()
+                           << "\n";
+    }
+    designBifOut->os() << "    }\n"
+                       << "  }\n"
+                       << "}";
+    designBifOut->keep();
+  }
+  std::vector<std::string> flags = {"",         "-arch", "versal",
+                                    "-image",   designBifFile.string(),
+                                    "-o",       outputPath,
+                                    "-w"};
+  std::vector<char *> cstrings;
+  cstrings.reserve(flags.size());
+  for (const auto &inputFlag : flags)
+    cstrings.push_back(const_cast<char *>(inputFlag.c_str()));
+  if (iree_aie_bootgen_main(cstrings.size(),
+                            const_cast<const char **>(&cstrings[0]))) {
+    llvm::errs() << "failed to execute bootgen for the merged PDI";
+    return failure();
+  }
+  return success();
+}
+
 LogicalResult emitDenseArrayAttrToFile(Operation *op, StringRef attrName,
                                        StringRef fileName) {
   // Get the attribute from the operation.

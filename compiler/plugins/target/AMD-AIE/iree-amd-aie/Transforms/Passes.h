@@ -99,6 +99,12 @@ std::unique_ptr<Pass> createAMDAIEAssignDeviceAffinitiesPass(
     AMDAIEAssignDeviceAffinitiesOptions options = {});
 std::unique_ptr<Pass> createAMDAIEResolveBufferOwnerPass();
 
+/// Give each distinct NPU dispatch design its own column range.
+std::unique_ptr<Pass> createAMDAIEPlanColumnsPass();
+
+/// Move a dispatch's cores to the column range its design was given.
+std::unique_ptr<Pass> createAMDAIEShiftColumnsPass();
+
 /// Expand arith float min/max ops into compare + select.
 std::unique_ptr<Pass> createAMDAIEExpandFloatMinMaxPass();
 

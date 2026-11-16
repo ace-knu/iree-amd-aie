@@ -34,6 +34,14 @@ mlir::LogicalResult aie2xclbin(
 mlir::LogicalResult emitDenseArrayAttrToFile(Operation *op, StringRef attrName,
                                              StringRef fileName);
 
+/// Writes one PDI at `outputPath` that configures every design whose CDO
+/// binaries (aie_cdo_{elfs,init,switches,enable}.bin, as aie2xclbin leaves them
+/// in its temp dir) are in `designDirs`. The designs must occupy disjoint
+/// tiles. `tempDir` holds the merged bif.
+mlir::LogicalResult generateMergedPDI(const std::string &outputPath,
+                                      ArrayRef<std::string> designDirs,
+                                      const std::string &tempDir);
+
 namespace detail {
 
 FailureOr<std::vector<std::string>> flagStringToVector(

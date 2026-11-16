@@ -154,6 +154,10 @@ struct AMDAIESession
     // dispatch and just grows in place (a fill created before dispatch
     // formation gets hoisted out as a splat the pool pipeline cannot take).
     passManager.addPass(AMDAIE::createAMDAIEPadPoolingDispatchesPass());
+    // With the dispatches final, give each distinct NPU design its own column
+    // range so the backend can serialize them as one PDI.
+    if (options.mergePdis)
+      passManager.addPass(AMDAIE::createAMDAIEPlanColumnsPass());
   }
 
   void populateHALTargetDevices(IREE::HAL::TargetDeviceList &targets) override {

@@ -94,6 +94,9 @@ struct AMDAIEOptions {
   OutliningStrategy enableFunctionOutlining{OutliningStrategy::Balanced};
   int callReplication{1};
   bool insertLoopAroundCoreBlock{false};
+  // See AMDAIEPlanColumns and the merge in AIETargetBackend::
+  // serializeExecutable.
+  bool mergePdis{false};
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -260,8 +263,10 @@ struct AMDAIEOptions {
             "With --iree-amdaie-root-placement: which non-root ops may be "
             "fused into an NPU root's dispatch. none (default: the dispatch "
             "is the root alone, what amd-aie codegen supports for "
-            "contractions today) or elementwise (every all-parallel "
-            "linalg.generic). Dispatches rooted on the host fuse as usual. "
+            "contractions today), elementwise (every all-parallel "
+            "linalg.generic) or cheap-elementwise (those without a "
+            "transcendental math op such as erf or exp, which the NPU runs "
+            "as scalar code). Dispatches rooted on the host fuse as usual. "
             "Replaces --iree-dispatch-creation-no-fuse-into-contraction-conv-"
             "roots, which also stops host dispatches from fusing."));
 
@@ -404,6 +409,16 @@ struct AMDAIEOptions {
         llvm::cl::desc("Flag to enable/disable insertion of loops around the "
                        "core blocks. Typically only used for granular "
                        "peformance measurement purposes."));
+
+    binder.opt<bool>(
+        "iree-amdaie-merge-pdis", mergePdis, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Place each distinct NPU dispatch design in its own column range "
+            "and serialize the designs that fit side by side as one PDI, so "
+            "the runtime (with --amdxdna_context_reuse) keeps one hardware "
+            "context and never reloads the array between them. Needs "
+            "--iree-amdaie-enable-infinite-loop-around-core-block and "
+            "designs narrower than the array (--iree-amdaie-num-cols)."));
 
     binder.opt<bool>(
         "iree-amdaie-matmul-elementwise-fusion", matmulElementwiseFusion,

@@ -122,7 +122,6 @@ OPTIONS = {
         "root": {
             "contraction": [
                 "--iree-amdaie-root-placement=contraction",
-                "--iree-amdaie-root-placement-npu-fusion=elementwise",
                 # A bias in a contraction's accumulator (an im2col conv)
                 # becomes an elementwise add, which the root K-fold folds
                 # into K. The Flow-phase fold of `off` takes named matmuls
@@ -135,6 +134,18 @@ OPTIONS = {
                 "--iree-dispatch-creation-parallel-dim-reshape-movement",
             ],
             "off": [],
+        },
+        # User choice, with --root contraction: which elementwise ops an NPU
+        # contraction dispatch takes. `elementwise`: all of them. `cheap`: not
+        # those with a transcendental math op (erf, exp, tanh, ...), which the
+        # NPU runs as scalar code: a GELU after FC1 then runs on the CPU.
+        "epilogue": {
+            "elementwise": [
+                "--iree-amdaie-root-placement-npu-fusion=elementwise",
+            ],
+            "cheap": [
+                "--iree-amdaie-root-placement-npu-fusion=cheap-elementwise",
+            ],
         },
         "pool": {
             "cpu": [],
@@ -152,6 +163,7 @@ DEFAULTS = {
     "numeric": "f32",
     "pool": "cpu",
     "root": "contraction",
+    "epilogue": "elementwise",
 }
 
 
@@ -175,6 +187,8 @@ def check(selected, devices):
     # Root placement puts only contractions on the NPU.
     if selected.get("pool") == "accel" and selected.get("root") != "off":
         return "--pool accel needs --root off"
+    if selected.get("epilogue") == "cheap" and selected.get("root") != "contraction":
+        return "--epilogue cheap needs --root contraction"
     return None
 
 

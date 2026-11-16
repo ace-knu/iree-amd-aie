@@ -119,8 +119,9 @@ def AMDAIEAnnotateRootDevices :
       "contraction, softmax, reduction, other.">,
     Option<"npuFusion", "npu-fusion", "std::string", /*default=*/"\"none\"",
       "Which non-root ops dispatch region formation may fuse into an NPU "
-      "root's dispatch (dispatch_creation.fusable_devices): none, or "
-      "elementwise (every all-parallel linalg.generic).">
+      "root's dispatch (dispatch_creation.fusable_devices): none, "
+      "elementwise (every all-parallel linalg.generic), or "
+      "cheap-elementwise (those without a transcendental math op).">
   ];
 }
 
@@ -173,6 +174,20 @@ def AMDAIELimitFusedInputs :
   let summary = "Do not fuse into an NPU contraction's dispatch the elementwise op that would take its streamed tensor inputs past the core tile's input DMA channels; runs after AMDAIEFoldBiasIntoReduction.";
   let constructor =
       "mlir::iree_compiler::AMDAIE::createAMDAIELimitFusedInputsPass()";
+}
+
+def AMDAIEPlanColumns :
+    Pass<"iree-amdaie-plan-columns", "ModuleOp"> {
+  let summary = "Give each distinct NPU dispatch design its own column range (amdaie.column_offset on the dispatch function), so the designs can share one PDI.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEPlanColumnsPass()";
+}
+
+def AMDAIEShiftColumns :
+    Pass<"iree-amdaie-shift-columns", "ModuleOp"> {
+  let summary = "Move a dispatch's cores to the column range in amdaie.column_offset (runs before tile assignment, which follows the cores).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEShiftColumnsPass()";
 }
 
 def AMDAIEResolveBufferOwner :

@@ -7,6 +7,8 @@
 #include "iree-amd-aie/Target/AIETarget.h"
 
 #include <fstream>
+#include <map>
+#include <set>
 #include <utility>
 
 #include "XCLBinGen.h"
@@ -569,6 +571,11 @@ LogicalResult AIETargetBackend::serializeExecutable(
   // path).
   Flatbuffer3dUInt32ArrayConverter patchConverter(ordinalCount);
   Flatbuffer3dUInt32ArrayConverter reconfDataConverter(ordinalCount);
+  // Per entry point (index i): its artifact, the directory aie2xclbin left its
+  // CDO binaries in, and the array columns its design occupies.
+  std::vector<std::string> artifacts(entryPointNames.size());
+  std::vector<std::string> designDirs(entryPointNames.size());
+  std::vector<std::set<int64_t>> designColumns(entryPointNames.size());
 
   for (size_t i = 0; i < entryPointNames.size(); i++) {
     uint64_t ordinal = entryPointOrdinals.at(entryPointNames[i]);
@@ -652,6 +659,13 @@ LogicalResult AIETargetBackend::serializeExecutable(
       return failure();
     }
 
+    // Columns this design occupies, for the PDI merge below.
+    {
+      std::set<int64_t> &cols = designColumns[i];
+      deviceOps[i].walk(
+          [&](xilinx::AIE::TileOp tileOp) { cols.insert(tileOp.getCol()); });
+    }
+
     if (failed(aie2xclbin(
             /*ctx=*/variantOp->getContext(),
             /*deviceOp=*/deviceOps[i],
@@ -729,9 +743,58 @@ LogicalResult AIETargetBackend::serializeExecutable(
       }
       artifactString = artifactInput->getBuffer();
     }
-    // Add the artifact to the converter.
-    artifactConvertor.addEntry(ordinal, artifactString);
+    artifacts[i] = std::move(artifactString);
+    designDirs[i] = entryPointWorkDir.str().str();
   }
+
+  // Serialize the designs that fit side by side (disjoint columns) as one PDI,
+  // so every entry point using one of them carries the same PDI and the
+  // runtime keeps a single hardware context. Entry points with identical PDIs
+  // are one design; designs are taken by entry-point count, and one whose
+  // columns are already taken keeps its own PDI.
+  if (options.mergePdis && options.deviceHal == AMDAIEOptions::DeviceHAL::AMDXDNA &&
+      !options.enableCtrlPkt) {
+    std::map<std::string, SmallVector<size_t>> entriesByPdi;
+    for (size_t i = 0; i < entryPointNames.size(); i++)
+      if (!artifacts[i].empty()) entriesByPdi[artifacts[i]].push_back(i);
+    SmallVector<SmallVector<size_t> *> designs;
+    for (auto &[pdi, entries] : entriesByPdi) designs.push_back(&entries);
+    llvm::stable_sort(designs, [](auto *a, auto *b) {
+      return a->size() > b->size();
+    });
+    std::set<int64_t> usedColumns;
+    SmallVector<size_t> mergedEntries;
+    SmallVector<std::string> mergedDirs;
+    for (SmallVector<size_t> *entries : designs) {
+      const std::set<int64_t> &cols = designColumns[entries->front()];
+      if (llvm::any_of(cols, [&](int64_t c) { return usedColumns.count(c); }))
+        continue;
+      usedColumns.insert(cols.begin(), cols.end());
+      mergedDirs.push_back(designDirs[entries->front()]);
+      mergedEntries.append(entries->begin(), entries->end());
+    }
+    if (mergedDirs.size() > 1) {
+      SmallString<128> mergedPdiPath(workDir);
+      llvm::sys::path::append(mergedPdiPath, "merged.pdi");
+      if (failed(generateMergedPDI(mergedPdiPath.str().str(), mergedDirs,
+                                   workDir.str().str())))
+        return moduleOp.emitOpError() << "failed to merge PDIs";
+      std::string errorMessage;
+      std::unique_ptr<llvm::MemoryBuffer> mergedInput =
+          openInputFile(mergedPdiPath, &errorMessage);
+      if (!mergedInput)
+        return moduleOp.emitOpError()
+               << "failed to open merged PDI: " << errorMessage;
+      for (size_t i : mergedEntries)
+        artifacts[i] = mergedInput->getBuffer().str();
+      LLVM_DEBUG(llvm::dbgs() << "merged " << mergedDirs.size()
+                              << " designs for " << mergedEntries.size()
+                              << " entry points\n");
+    }
+  }
+  for (size_t i = 0; i < entryPointNames.size(); i++)
+    artifactConvertor.addEntry(entryPointOrdinals.at(entryPointNames[i]),
+                               artifacts[i]);
 
   // Serialize the executable to flatbuffer format
   switch (options.deviceHal) {

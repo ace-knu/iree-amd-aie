@@ -1057,6 +1057,9 @@ void addAMDAIEObjectFifoLoweringPasses(
     passManager.addPass(createAMDAIEAssignLogicalObjectFifoDepthPass(options));
   }
 
+  // Move the cores to the column range planned for this design (no-op without
+  // amdaie.column_offset); tile assignment follows the cores.
+  passManager.addPass(createAMDAIEShiftColumnsPass());
   passManager.addPass(createAMDAIEAssignTilesPass());
   passManager.addPass(createCSEPass());
   passManager.addPass(createCanonicalizerPass());

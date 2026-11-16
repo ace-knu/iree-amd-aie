@@ -28,6 +28,11 @@
 //   none        - nothing (the NPU root dispatch is the root alone). What the
 //                 amd-aie codegen supports today for contraction dispatches.
 //   elementwise - every all-parallel linalg.generic.
+//   cheap-elementwise - every all-parallel linalg.generic without a
+//                 transcendental math op (erf, exp, tanh, log, sqrt, ...).
+//                 The NPU runs those as scalar code, which on a contraction
+//                 epilogue (a GELU after FC1) costs far more than the host
+//                 dispatch it saves; such ops stay on the host.
 //
 // AMDAIEAssignDeviceAffinities (Flow phase, with use-root-annotations) reads
 // the annotation back from inside each outlined executable.
@@ -42,6 +47,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/IR/LinalgInterfaces.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Interfaces/TilingInterface.h"
 #include "llvm/ADT/StringSet.h"
@@ -74,6 +80,20 @@ static bool hasMatmulInstruction(linalg::LinalgOp op,
       getElementTypeOrSelf(op.getDpsInputOperand(0)->get().getType()),
       getElementTypeOrSelf(op.getDpsInputOperand(1)->get().getType()),
       getElementTypeOrSelf(op.getDpsInitOperand(0)->get().getType())));
+}
+
+/// True if the generic's body has a math op that the NPU runs as scalar code
+/// (erf, exp, tanh, log, sqrt, ...). abs, fma and copysign are cheap.
+static bool hasTranscendentalOp(linalg::GenericOp genericOp) {
+  return genericOp.getBody()
+      ->walk([](Operation *op) {
+        if (isa<math::MathDialect>(op->getDialect()) &&
+            !isa<math::AbsFOp, math::AbsIOp, math::FmaOp, math::CopySignOp>(
+                op))
+          return WalkResult::interrupt();
+        return WalkResult::advance();
+      })
+      .wasInterrupted();
 }
 
 /// Root kind of `op`, or empty if dispatch region formation would not make it
@@ -148,11 +168,15 @@ void AMDAIEAnnotateRootDevicesPass::runOnOperation() {
     }
   }
 
-  if (npuFusion != "none" && npuFusion != "elementwise") {
+  if (npuFusion != "none" && npuFusion != "elementwise" &&
+      npuFusion != "cheap-elementwise") {
     moduleOp.emitError("annotate-root-devices: unknown npu-fusion '")
-        << npuFusion << "' (expected none or elementwise)";
+        << npuFusion
+        << "' (expected none, elementwise or cheap-elementwise)";
     return signalPassFailure();
   }
+  bool fuseElementwise = npuFusion != "none";
+  bool skipTranscendental = npuFusion == "cheap-elementwise";
   ArrayAttr npuOnly = npu ? ArrayAttr::get(ctx, {npu}) : ArrayAttr();
 
   moduleOp.walk([&](Operation *op) {
@@ -164,8 +188,9 @@ void AMDAIEAnnotateRootDevicesPass::runOnOperation() {
     StringRef kind = rootKind(op);
     if (kind.empty()) {
       auto genericOp = dyn_cast<linalg::GenericOp>(op);
-      if (npuOnly && npuFusion == "elementwise" && genericOp &&
-          genericOp.getNumLoops() == genericOp.getNumParallelLoops())
+      if (npuOnly && fuseElementwise && genericOp &&
+          genericOp.getNumLoops() == genericOp.getNumParallelLoops() &&
+          !(skipTranscendental && hasTranscendentalOp(genericOp)))
         op->setAttr("dispatch_creation.fusable_devices", npuOnly);
       return;
     }
