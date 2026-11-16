@@ -1,0 +1,127 @@
+---
+date: 2026-11-16
+status: current
+topic: NPU 디스패치 고정비(PDI 재적재)를 없애는 4 단계, 열 수별 실행 시간 측정, 열 배치·PDI 묶음 비용 함수
+---
+
+# NPU 고정비 제거와 열 배치 비용 함수 (11/16)
+
+브랜치 `fixed-cost` (커밋 `8713fb28`, `90060e1b`, `e6370c0f`, `2ee54f2d`). 측정은 npu4, bf16, batch 1.
+
+## 1. 출발점: 디스패치당 약 2 ms
+
+- rp-on-dev 의 NPU 디스패치는 크기와 무관하게 약 2.0 ms 였다(BERT int8 96 개 x 2 ms = 192 ms / 279 ms).
+- 원인: 런타임이 디스패치마다 hw context 를 새로 만들고 지운다(`direct_command_buffer.cc`). 컨텍스트가 바뀌면
+  펌웨어가 PDI 를 다시 올리고, 그 비용은 코어 수에 비례한다(팀원 측정 0.06 + 0.06 x 코어 ms, 8 열 32 코어 1.98 ms).
+- 같은 컨텍스트를 연속 실행하면 0.1~0.14 ms 다(XRT passthrough 0.108 ms, 우리 matmul 0.14 ms).
+
+## 2. 4 단계와 결과
+
+| 단계 | 내용 | 플래그 |
+|---|---|---|
+| 1 | 코어 무한 루프 + PDI 바이트 키 컨텍스트 LRU | `--iree-amdaie-enable-infinite-loop-around-core-block=true`, 런타임 `--amdxdna_context_reuse=8` |
+| 2 | 초월 함수(erf 등) epilogue 를 CPU 로 | `--iree-amdaie-root-placement-npu-fusion=cheap-elementwise` (스크립트 `--epilogue cheap`) |
+| 3 | 디스패치를 좁은 열로 | `--iree-amdaie-num-cols=1` |
+| 4 | 설계마다 다른 열에 놓고 PDI 하나로 합침 | `--iree-amdaie-merge-pdis` (+ `-widen`, `-widths=`) |
+
+| 모델 | rp-on-dev | +1 | +2 | +3 | +4 | +넓히기/열 배치 |
+|---|---:|---:|---:|---:|---:|---:|
+| BERT bf16 (S=32) | 271 ms | 226 | 190 | 70.6 | 42.2 | **31.9** (FC1/FC2 2 열) |
+| VGG16 bf16 | 105 ms | 95.8 | - | 멈춤 | - | **85.8** (층별 열, PDI 8 묶음) |
+
+모든 단계에서 출력 정확도는 그대로다(BERT corr 0.99939, VGG corr 0.99994 / top-1 일치).
+
+알게 된 것:
+- GELU 를 NPU epilogue 에 두면 스칼라 erf 라 32 코어에서 약 3 ms, 4 코어에서 약 23 ms 다. CPU 디스패치로는 0.22 ms.
+- 1 열 고정은 큰 연산에서 실패한다(ViT FC1 166 ms, VGG conv1_2 는 1 열에서 멈춤). 열 수는 디스패치마다 골라야 한다.
+- BERT int8 은 무한 루프를 켜면 FC1+GELU 코어 코드가 11.7 -> 20.5 KB 로 16 KB 를 넘어 컴파일 실패(lock 변환이 본문을 펼침).
+
+## 3. 열 수별 실행 시간 측정 (재적재 없음)
+
+같은 크기를 3 번 연속 실행하고 컨텍스트를 재사용한 디스패치만 썼다. 자료 `_local/colcap*/rows2.json`.
+
+| M x K x N | 1 열 | 2 열 | 4 열 | 8 열 |
+|---|---:|---:|---:|---:|
+| 32x768x768 | 0.30 | 0.26 | 0.17 | 0.16 |
+| 128x768x768 | 0.47 | 0.26 | 0.21 | 0.19 |
+| 32x768x3072 | 1.60 | 0.86 | 0.50 | 0.37 |
+| 512x768x3072 | 10.98 | 4.45 | 2.39 | 1.50 |
+| 50176x27x64 (VGG conv1) | 1.36 | 2.03 | 2.21 | 3.48 |
+| 50176x576x64 (conv2) | 멈춤 | 4.25 | 3.72 | 4.58 |
+| 3136x2304x256 (conv6) | 8.31 | 3.04 | 1.75 | 1.27 |
+| 1x25088x4096 (FC1) | 61.1 | 30.1 | 17.1 | 10.4 |
+
+PDI 재적재 비용(재적재 디스패치 - 재사용 디스패치): 1 열 0.38, 2 열 0.60, 4 열 1.07, 8 열 1.96 ms.
+
+경험 규칙:
+- 약 75 MMAC 이하(가중치 1.2 MB 이하면 약 150 MMAC), 또는 K 가 아주 작은 경우는 1 열이 열당 가장 효율적.
+- 그보다 크면 최소 2 열(1 -> 2 열이 2 배 넘게 빨라짐, 1 열은 L2 512 KB 를 넘는 것으로 추정).
+- 입력 활성값이 지배하는 경우(M 수만, N <= 128)는 4 열 이상 이득 없음. 가중치가 지배하는 경우(FC, GEMV)는 8 열까지 열에 비례.
+
+## 4. 비용 함수
+
+결정 변수: NPU 설계(같은 디스패치 함수) d 마다 열 수 w_d (1, 2, 4, 8) 와 PDI 묶음 g_d.
+
+설계 실행 시간 (측정표가 있으면 측정값, 없으면 roofline 근사):
+
+    T_d(w) = t0 + max( MAC / (P w^a),  W_bytes / (Bw w^a),  (A_bytes + O_bytes) / (Ba min(w,2)^a) )
+    t0 = 0.1 ms, P = 열당 200 GMAC/s, Bw = 열당 4.0 GB/s, Ba = 열당 8 GB/s, a = 0.8
+
+- bf16 21 크기 x 4 열로 맞춤. 오차 중앙값 17 %, 90 백분위 44 %. 가장 빠른 열 수를 21 개 중 19 개에서 맞힘.
+
+재적재: L(c) = 0.06 + 0.24 c ms (c = 묶음의 열 수).
+
+추론 한 번(순환)의 NPU 비용:
+
+    C = sum_d n_d T_d(w_d) + sum_G entries(G) L(cols(G))
+
+- entries(G) = 실행 순서에서 앞 디스패치가 G 밖이고 지금 디스패치가 G 안인 횟수(순환).
+  트랜스포머는 층마다 묶음이 바뀌면 entries 가 층 수배, VGG 같은 단방향 모델은 묶음당 1.
+- 제약: 묶음마다 sum w <= 8. 하드웨어 컨텍스트 <= 16. 코어 프로그램 <= 16 KB.
+
+풀이: 설계를 처음 나오는 순서로 놓고 연속 구간을 묶음으로 하는 DP. entries(G) 는 G 만 보고 계산되므로 구간 비용이 분해된다.
+구간 안의 열 수는 sum w <= 8 배낭 문제.
+
+검증: VGG 예측 46.0 ms / 실측 47.2 ms. BERT 넓히기 예측 27 ms / 실측 31.9 ms.
+
+## 5. 자동 계획 (`--iree-amdaie-merge-pdis-auto`, 커밋 `9eef1396`)
+
+`AMDAIEPlanColumns` 가 위 비용 함수로 설계별 열 수와 PDI 묶음을 정한다. 측정표는 `--iree-amdaie-cost-table=a.json,...`
+(`_local/colcap*/rows2.json` 형식), 없으면 roofline.
+
+| 모델 | 손으로 정한 배치 | 자동 (측정표) | 자동 (roofline 만) | 8 열 각자 |
+|---|---:|---:|---:|---:|
+| BERT bf16 S=32 | 31.9 ms | **31.3 ms** | - | 190 ms |
+| VGG16 bf16 (3 회 번갈아 잰 중앙값) | 87.4 ms | **87.5 ms** | NPU 56.2 ms(8 열과 같음) | 96.5 ms |
+
+roofline 만으로는 VGG 에서 좋은 배치를 못 고른다(오차 중앙값 17 %). 측정표가 핵심이다.
+
+## 6. CPU 경계 비용
+
+NPU matmul 16 개 체인 vs 그 사이마다 CPU 디스패치(exp) 1 개씩(`_local/boundary/`, trace 런타임).
+
+- CPU 디스패치 하나를 끼우면 +0.43 ms. 그중 CPU 계산 0.06 ms, 동기화 약 0.38 ms(경계 한 번 약 0.19 ms).
+- trace 켠 값이라 실제보다 클 수 있다. trace 없는 iree-benchmark-module 은 이 모듈에서
+  `buffer.cc:247` assertion(amdxdna 버퍼가 아닌 버퍼)으로 죽는다(별도 버그).
+- BERT bf16 은 CPU 디스패치 126 개 x 0.38 ms ~ 48 ms 로 trace 호스트 시간(약 43 ms)과 맞는다. 다음 병목.
+
+## 7. int8
+
+`--epilogue cheap` 이 int8 재양자화(`math.roundeven` 등)도 CPU 로 보낸다. NPU 디스패치가 순수 i8 matmul 만 남아
+층별 상수가 PDI 에서 빠진다(상수 스트리밍 없이 해결). FC1 프로그램 메모리 초과도 사라졌다.
+
+| BERT int8 S=32 | exec | 고유 PDI | NPU / CPU 디스패치 | 정확도 |
+|---|---:|---:|---|---|
+| rp-on-dev | 279 ms | 96 | 96 / 88 | corr 0.82 |
+| + 무한 루프 | 컴파일 실패(FC1 20.5 KB) | | | |
+| + cheap + 재사용 (8 열) | 209 ms | 7 | 96 / 232 | corr 1.00000 |
+| + 1 열 + 자동 PDI 합치기 | **26.4 ms** | 1 | 96 / 208 | corr 1.00000 (CPU 참조와 바이트 동일) |
+
+`--iree-flow-inline-constants-max-byte-length=0` 은 차이 없음(cheap 이 이미 상수를 밖으로 뺌).
+
+## 8. 남은 것
+
+- CPU 경계 비용을 이기종 배정 비용 함수에 넣기(재양자화를 CPU 로 빼는 것도 지금은 규칙이지 비용 판단이 아님).
+- int8 측정표(지금 int8 자동 계획은 bf16 표를 근사로 씀). attention(QK^T, PV) 측정표.
+- 6 조합(BERT/ViT/VGG x int8/bf16) 전체를 자동 계획으로 다시 재기.
+- executable 중복 제거를 켜면 `memref.subview ... non-zero base offset` 컴파일 오류(별도 버그).
