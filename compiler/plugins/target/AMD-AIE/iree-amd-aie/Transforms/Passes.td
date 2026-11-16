@@ -184,7 +184,11 @@ def AMDAIEPlanColumns :
   let options = [
     Option<"widen", "widen", "bool", /*default=*/"false",
       "Give the columns the designs leave free to the design with the most "
-      "work per column (doubling its width, amdaie.num_cols), while it fits.">
+      "work per column (doubling its width, amdaie.num_cols), while it fits.">,
+    Option<"widths", "widths", "std::string", /*default=*/"\"\"",
+      "Experiment: comma-separated column count per design, in order of first "
+      "dispatch; the designs fill the array in that order and start a new PDI "
+      "group at column 0 when the next one does not fit. Overrides widen.">
   ];
 }
 

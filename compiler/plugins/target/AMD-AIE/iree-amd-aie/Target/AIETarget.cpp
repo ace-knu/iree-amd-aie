@@ -747,36 +747,46 @@ LogicalResult AIETargetBackend::serializeExecutable(
     designDirs[i] = entryPointWorkDir.str().str();
   }
 
-  // Serialize the designs that fit side by side (disjoint columns) as one PDI,
-  // so every entry point using one of them carries the same PDI and the
-  // runtime keeps a single hardware context. Entry points with identical PDIs
-  // are one design; designs are taken by entry-point count, and one whose
-  // columns are already taken keeps its own PDI.
-  if (options.mergePdis && options.deviceHal == AMDAIEOptions::DeviceHAL::AMDXDNA &&
+  // Serialize designs that sit side by side (disjoint columns) as one PDI, so
+  // every entry point using one of them carries the same PDI and the runtime
+  // keeps one hardware context for them. Entry points with identical PDIs are
+  // one design. Designs are taken in order of their first entry point (the
+  // order AMDAIEPlanColumns laid them out in); one whose columns overlap the
+  // current group's starts the next group.
+  if (options.mergePdis &&
+      options.deviceHal == AMDAIEOptions::DeviceHAL::AMDXDNA &&
       !options.enableCtrlPkt) {
     std::map<std::string, SmallVector<size_t>> entriesByPdi;
     for (size_t i = 0; i < entryPointNames.size(); i++)
       if (!artifacts[i].empty()) entriesByPdi[artifacts[i]].push_back(i);
     SmallVector<SmallVector<size_t> *> designs;
     for (auto &[pdi, entries] : entriesByPdi) designs.push_back(&entries);
-    llvm::stable_sort(designs, [](auto *a, auto *b) {
-      return a->size() > b->size();
-    });
-    std::set<int64_t> usedColumns;
-    SmallVector<size_t> mergedEntries;
-    SmallVector<std::string> mergedDirs;
+    llvm::sort(designs,
+               [](auto *a, auto *b) { return a->front() < b->front(); });
+
+    struct Group {
+      std::set<int64_t> columns;
+      SmallVector<std::string> dirs;
+      SmallVector<size_t> entries;
+    };
+    SmallVector<Group> groups(1);
     for (SmallVector<size_t> *entries : designs) {
       const std::set<int64_t> &cols = designColumns[entries->front()];
-      if (llvm::any_of(cols, [&](int64_t c) { return usedColumns.count(c); }))
-        continue;
-      usedColumns.insert(cols.begin(), cols.end());
-      mergedDirs.push_back(designDirs[entries->front()]);
-      mergedEntries.append(entries->begin(), entries->end());
+      if (llvm::any_of(cols, [&](int64_t c) {
+            return groups.back().columns.count(c);
+          }))
+        groups.emplace_back();
+      Group &group = groups.back();
+      group.columns.insert(cols.begin(), cols.end());
+      group.dirs.push_back(designDirs[entries->front()]);
+      group.entries.append(entries->begin(), entries->end());
     }
-    if (mergedDirs.size() > 1) {
+    for (auto [index, group] : llvm::enumerate(groups)) {
+      if (group.dirs.size() < 2) continue;
       SmallString<128> mergedPdiPath(workDir);
-      llvm::sys::path::append(mergedPdiPath, "merged.pdi");
-      if (failed(generateMergedPDI(mergedPdiPath.str().str(), mergedDirs,
+      llvm::sys::path::append(mergedPdiPath,
+                              "merged_" + std::to_string(index) + ".pdi");
+      if (failed(generateMergedPDI(mergedPdiPath.str().str(), group.dirs,
                                    workDir.str().str())))
         return moduleOp.emitOpError() << "failed to merge PDIs";
       std::string errorMessage;
@@ -785,11 +795,11 @@ LogicalResult AIETargetBackend::serializeExecutable(
       if (!mergedInput)
         return moduleOp.emitOpError()
                << "failed to open merged PDI: " << errorMessage;
-      for (size_t i : mergedEntries)
+      for (size_t i : group.entries)
         artifacts[i] = mergedInput->getBuffer().str();
-      LLVM_DEBUG(llvm::dbgs() << "merged " << mergedDirs.size()
-                              << " designs for " << mergedEntries.size()
-                              << " entry points\n");
+      LLVM_DEBUG(llvm::dbgs() << "merged group " << index << ": "
+                              << group.dirs.size() << " designs for "
+                              << group.entries.size() << " entry points\n");
     }
   }
   for (size_t i = 0; i < entryPointNames.size(); i++)

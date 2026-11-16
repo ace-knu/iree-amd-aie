@@ -107,7 +107,39 @@ class AMDAIEPlanColumnsPass
       designs[entry->second].dispatches++;
       designOfFunc[func] = entry->second;
     });
-    if (designs.empty() || arrayCols / designCols <= 1) return;
+    if (designs.empty() || (widths.empty() && arrayCols / designCols <= 1))
+      return;
+
+    // Explicit widths (experiment): the i-th design gets the i-th width, and
+    // the designs fill the array in order, starting a new PDI group at column
+    // 0 when the next one does not fit.
+    if (!widths.empty()) {
+      SmallVector<StringRef> parts;
+      StringRef(widths).split(parts, ',', -1, /*KeepEmpty=*/false);
+      int64_t offset = 0;
+      for (auto [index, design] : llvm::enumerate(designs)) {
+        int64_t width = designCols;
+        if (index < parts.size() && parts[index].trim().getAsInteger(10, width)) {
+          module.emitError("plan-columns: bad width '") << parts[index] << "'";
+          return signalPassFailure();
+        }
+        if (width <= 0 || width > arrayCols) {
+          module.emitError("plan-columns: width ")
+              << width << " outside the " << arrayCols << "-column array";
+          return signalPassFailure();
+        }
+        if (offset + width > arrayCols) offset = 0;
+        for (func::FuncOp func : design.funcs) {
+          func->setAttr("amdaie.column_offset",
+                        IntegerAttr::get(IntegerType::get(ctx, 64), offset));
+          if (width != designCols)
+            func->setAttr("amdaie.num_cols",
+                          IntegerAttr::get(IntegerType::get(ctx, 64), width));
+        }
+        offset += width;
+      }
+      return;
+    }
 
     int64_t used = designCols * designs.size();
     if (widen && used <= arrayCols) {

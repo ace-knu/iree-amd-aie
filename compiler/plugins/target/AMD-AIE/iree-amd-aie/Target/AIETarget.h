@@ -98,6 +98,7 @@ struct AMDAIEOptions {
   // serializeExecutable.
   bool mergePdis{false};
   bool mergePdisWiden{false};
+  std::string mergePdisWidths;
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -428,6 +429,15 @@ struct AMDAIEOptions {
             "With --iree-amdaie-merge-pdis: columns the designs leave free go "
             "to the design with the most contraction work per column, "
             "doubling its width while it fits."));
+
+    binder.opt<std::string>(
+        "iree-amdaie-merge-pdis-widths", mergePdisWidths,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Experiment, with --iree-amdaie-merge-pdis: comma-separated column "
+            "count per NPU design in order of first dispatch. The designs fill "
+            "the array in that order; one that does not fit starts a new PDI "
+            "group at column 0. Overrides --iree-amdaie-merge-pdis-widen."));
 
     binder.opt<bool>(
         "iree-amdaie-matmul-elementwise-fusion", matmulElementwiseFusion,

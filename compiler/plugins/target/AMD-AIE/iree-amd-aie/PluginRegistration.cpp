@@ -159,6 +159,7 @@ struct AMDAIESession
     if (options.mergePdis) {
       AMDAIE::AMDAIEPlanColumnsOptions planOptions;
       planOptions.widen = options.mergePdisWiden;
+      planOptions.widths = options.mergePdisWidths;
       passManager.addPass(AMDAIE::createAMDAIEPlanColumnsPass(planOptions));
     }
   }
