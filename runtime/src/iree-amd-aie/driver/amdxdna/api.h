@@ -27,6 +27,14 @@ struct iree_hal_amdxdna_device_params {
   // removing the per-command host round-trip. Default 0 = the proven
   // per-command ERT_START_CU path.
   int32_t cmd_chain;
+  // Maximum number of hardware contexts kept alive across non-control-packet
+  // dispatches, keyed by PDI bytes (LRU). A dispatch whose PDI matches a kept
+  // context reuses it, so the firmware does not reload the PDI when the same
+  // context runs back to back. Requires executables compiled with
+  // `--iree-amdaie-enable-infinite-loop-around-core-block=true` (the cores
+  // must wait for the next run instead of halting). 0 = off (default): a fresh
+  // context per dispatch.
+  int32_t context_reuse;
 };
 
 IREE_API_EXPORT void iree_hal_amdxdna_device_options_initialize(

@@ -61,6 +61,9 @@ struct iree_hal_amdxdna_device {
   // When true, dispatches are submitted as a single ERT_CMD_CHAIN instead of
   // per-command issue/wait (see iree_hal_amdxdna_device_params::cmd_chain).
   bool cmd_chain;
+  // Capacity of the reusable hardware-context LRU for non-control-packet
+  // dispatches (see iree_hal_amdxdna_device_params::context_reuse); 0 = off.
+  uint32_t context_reuse;
   // Native hardware-context cache for control-packet bootstrap PDIs.
   // Implementation-private so HAL-facing code does not expose STL maps/locks.
   iree_hal_amdxdna_device_context_cache_t* pdi_context_cache;

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 
+#include "iree-amd-aie/driver/amdxdna/device_internal.h"
 #include "iree-amd-aie/driver/amdxdna/executable_internal.h"
 #include "iree-amd-aie/driver/amdxdna/util.h"
 #include "iree-amd-aie/schemas/pdi_executable_def_reader.h"
@@ -524,6 +525,7 @@ iree_status_t iree_hal_amdxdna_native_executable_create(
       std::vector<uint8_t> pdiVector(pdi_fb,
                                      pdi_fb + flatbuffers_string_len(pdi_fb));
       params->pdi = pdiVector;
+      params->pdi_hash = iree_hal_amdxdna_hash_pdi(params->pdi);
     }
 
     // Get the asm instructions runlist for the current entry point, and store

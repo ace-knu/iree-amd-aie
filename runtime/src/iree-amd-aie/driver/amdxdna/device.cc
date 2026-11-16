@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -76,6 +77,23 @@ struct iree_hal_amdxdna_device_context_cache_t {
                      iree_hal_amdxdna_context_cache_key_hash_t>
       contexts;
   std::mutex mutex;
+
+  // Reusable contexts for non-control-packet dispatches, most recently used
+  // first, at most `iree_hal_amdxdna_device::context_reuse` entries (the
+  // driver caps hardware contexts at 16 system-wide, so this cannot be
+  // unbounded). Keyed by PDI bytes alone: entry points of different
+  // executables (distinct export names) with identical PDIs share a context and
+  // run through the CU index it was opened with. Guarded by `mutex`.
+  struct reusable_t {
+    uint64_t pdi_hash;
+    std::vector<uint8_t> pdi;
+    // PDI bytes of the entry point that last matched this entry: a dispatch
+    // from the same executable skips the byte compare.
+    const uint8_t* last_source;
+    std::shared_ptr<iree_hal_amdxdna_native_context_t> context;
+    iree_hal_amdxdna_native_cu_index_t cu_index;
+  };
+  std::list<reusable_t> reusable;
 };
 
 iree_hal_amdxdna_device::iree_hal_amdxdna_device(
@@ -102,6 +120,8 @@ iree_hal_amdxdna_device::iree_hal_amdxdna_device(
   iree_hal_resource_initialize(&iree_hal_amdxdna_device_vtable, &resource);
   this->host_allocator = host_allocator;
   this->cmd_chain = options->cmd_chain != 0;
+  this->context_reuse =
+      options->context_reuse > 0 ? (uint32_t)options->context_reuse : 0;
   this->power_mode_applied = false;
 
   iree_arena_block_pool_initialize(ARENA_BLOCK_SIZE, host_allocator,
@@ -1049,6 +1069,7 @@ static void iree_hal_amdxdna_device_destroy(iree_hal_device_t* base_device) {
   {
     std::lock_guard<std::mutex> lock(device->pdi_context_cache->mutex);
     device->pdi_context_cache->contexts.clear();
+    device->pdi_context_cache->reusable.clear();
   }
   iree_hal_amdxdna_native_device_destroy(device->native_device);
   // The device struct is placement-new'd in iree_hal_amdxdna_device_create;
@@ -1105,6 +1126,91 @@ iree_status_t iree_hal_amdxdna_device_get_or_create_context(
       raw_context, iree_hal_amdxdna_native_context_destroy);
   device->pdi_context_cache->contexts.emplace(std::move(key), ctx);
   *out_context = ctx;
+  return iree_ok_status();
+}
+
+uint64_t iree_hal_amdxdna_hash_pdi(const std::vector<uint8_t>& pdi) {
+  uint64_t hash = 1469598103934665603ull;
+  for (uint8_t byte : pdi) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  return hash;
+}
+
+static iree_status_t iree_hal_amdxdna_device_create_reusable_context(
+    iree_hal_amdxdna_device* device, iree_const_byte_span_t pdi,
+    iree_string_view_t kernel_name,
+    std::shared_ptr<iree_hal_amdxdna_native_context_t>* out_context,
+    iree_hal_amdxdna_native_cu_index_t* out_cu_index) {
+  iree_hal_amdxdna_native_context_t* raw_context = nullptr;
+  IREE_RETURN_IF_ERROR(iree_hal_amdxdna_native_device_create_context(
+      device->native_device, pdi, kernel_name, &raw_context));
+  std::shared_ptr<iree_hal_amdxdna_native_context_t> context(
+      raw_context, iree_hal_amdxdna_native_context_destroy);
+  IREE_RETURN_IF_ERROR(iree_hal_amdxdna_native_context_open_cu(
+      context.get(), kernel_name, out_cu_index));
+  *out_context = std::move(context);
+  return iree_ok_status();
+}
+
+iree_status_t iree_hal_amdxdna_device_acquire_reusable_context(
+    iree_hal_amdxdna_device* device, iree_const_byte_span_t pdi,
+    uint64_t pdi_hash, iree_string_view_t kernel_name,
+    std::shared_ptr<iree_hal_amdxdna_native_context_t>* out_context,
+    iree_hal_amdxdna_native_cu_index_t* out_cu_index) {
+  IREE_TRACE_ZONE_BEGIN(z0);
+  *out_context = nullptr;
+  auto& cache = *device->pdi_context_cache;
+  std::lock_guard<std::mutex> lock(cache.mutex);
+
+  for (auto it = cache.reusable.begin(); it != cache.reusable.end(); ++it) {
+    if (it->pdi_hash != pdi_hash || it->pdi.size() != pdi.data_length) {
+      continue;
+    }
+    if (it->last_source != pdi.data &&
+        memcmp(it->pdi.data(), pdi.data, pdi.data_length) != 0) {
+      continue;
+    }
+    it->last_source = pdi.data;
+    cache.reusable.splice(cache.reusable.begin(), cache.reusable, it);
+    *out_context = cache.reusable.front().context;
+    *out_cu_index = cache.reusable.front().cu_index;
+    IREE_TRACE_ZONE_APPEND_TEXT(z0, "hit");
+    IREE_TRACE_ZONE_END(z0);
+    return iree_ok_status();
+  }
+
+  // Miss: make room first (an evicted context still running a dispatch stays
+  // alive through that dispatch's reference).
+  while (cache.reusable.size() >= device->context_reuse) {
+    cache.reusable.pop_back();
+  }
+  std::shared_ptr<iree_hal_amdxdna_native_context_t> context;
+  iree_hal_amdxdna_native_cu_index_t cu_index;
+  iree_status_t status = iree_hal_amdxdna_device_create_reusable_context(
+      device, pdi, kernel_name, &context, &cu_index);
+  if (!iree_status_is_ok(status) && !cache.reusable.empty()) {
+    // The driver's hardware-context limit is system-wide: drop the kept
+    // contexts and try once more before failing.
+    iree_status_ignore(status);
+    cache.reusable.clear();
+    status = iree_hal_amdxdna_device_create_reusable_context(
+        device, pdi, kernel_name, &context, &cu_index);
+  }
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(z0, status);
+
+  iree_hal_amdxdna_device_context_cache_t::reusable_t entry;
+  entry.pdi_hash = pdi_hash;
+  entry.pdi.assign(pdi.data, pdi.data + pdi.data_length);
+  entry.last_source = pdi.data;
+  entry.context = context;
+  entry.cu_index = cu_index;
+  cache.reusable.push_front(std::move(entry));
+  *out_context = std::move(context);
+  *out_cu_index = cu_index;
+  IREE_TRACE_ZONE_APPEND_TEXT(z0, "miss");
+  IREE_TRACE_ZONE_END(z0);
   return iree_ok_status();
 }
 

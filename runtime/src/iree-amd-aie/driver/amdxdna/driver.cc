@@ -81,6 +81,11 @@ iree_status_t iree_hal_amdxdna_device_options_parse(
       IREE_RETURN_IF_ERROR(iree_hal_amdxdna_parse_non_negative_int32_option(
           key, value, &ivalue));
       params->cmd_chain = ivalue;
+    } else if (iree_string_view_equal(key,
+                                      IREE_SV("amdxdna_context_reuse"))) {
+      IREE_RETURN_IF_ERROR(iree_hal_amdxdna_parse_non_negative_int32_option(
+          key, value, &ivalue));
+      params->context_reuse = ivalue;
     } else if (iree_string_view_equal(key, IREE_SV("amdxdna_device_path"))) {
       params->device_path = value;
     } else if (iree_string_view_equal(key, IREE_SV("amdxdna_power_mode"))) {
@@ -212,6 +217,8 @@ static iree_status_t iree_hal_amdxdna_driver_dump_device_info(
       power_mode.data));
   IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
       builder, "  cmd_chain: %s\n", params->cmd_chain ? "true" : "false"));
+  IREE_RETURN_IF_ERROR(iree_string_builder_append_format(
+      builder, "  context_reuse: %d\n", params->context_reuse));
   return iree_ok_status();
 }
 

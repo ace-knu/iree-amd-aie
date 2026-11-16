@@ -62,6 +62,9 @@ def add_run_args(ap):
                          "(execution without the module load); default: off")
     ap.add_argument("--verbose", action="store_true",
                     help="also print per-dispatch times from a traced run")
+    ap.add_argument("--run-flag", action="append", default=[], dest="run_flags",
+                    help="extra iree-run-module flag (e.g. --amdxdna_context_reuse=8), "
+                         "repeatable; applies to every run of the module, not the reference")
 
 
 def sha(paths, extra=(), n=12):
@@ -177,10 +180,12 @@ def format_metrics(m):
     return ", ".join(s)
 
 
-def run_model(outdir, inputs, runs, warmup, verbose=False, benchmark=0):
+def run_model(outdir, inputs, runs, warmup, verbose=False, benchmark=0, run_flags=()):
     """Runs and checks the module in `outdir`; returns the result dict written
-    to outdir/result.json, plus the per-dispatch report when `verbose`."""
+    to outdir/result.json, plus the per-dispatch report when `verbose`.
+    `run_flags` are added to the module's run flags."""
     config = json.loads((outdir / "config.json").read_text())
+    config["device"]["run"] = config["device"]["run"] + list(run_flags)
     vmfb, mlir = outdir / "model.vmfb", outdir / "model.mlir"
     num_outputs = len(onnx.load(config["onnx"], load_external_data=False).graph.output)
     for p in inputs:
@@ -230,7 +235,7 @@ def main():
     add_run_args(ap)
     args = ap.parse_args()
     config, result, report = run_model(args.dir, args.inputs, args.runs, args.warmup,
-                                       args.verbose, args.benchmark)
+                                       args.verbose, args.benchmark, args.run_flags)
     print_summary(config, result, args.runs, report)
 
 

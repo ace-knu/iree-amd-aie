@@ -20,6 +20,9 @@
 
 struct iree_hal_amdxdna_kernel_params {
   std::vector<uint8_t> pdi;
+  // Hash of `pdi`, computed once at load so the reusable-context lookup does
+  // not rehash the PDI on every dispatch.
+  uint64_t pdi_hash{0};
   std::vector<std::vector<uint32_t>> asm_inst_runlist;
   std::vector<std::vector<uint32_t>> reconf_data_runlist;
   // Host patch table parallel to `asm_inst_runlist`: each inner vector is a

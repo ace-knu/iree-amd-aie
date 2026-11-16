@@ -995,7 +995,15 @@ static iree_status_t iree_hal_amdxdna_direct_command_buffer_dispatch(
   IREE_TRACE_MESSAGE_DYNAMIC(INFO, kernel_name.data, kernel_name.size);
   std::shared_ptr<iree_hal_amdxdna_native_context_t> context;
   iree_hal_amdxdna_native_cu_index_t cu_idx;
-  if (num_reconfigurations == 0) {
+  if (num_reconfigurations == 0 && command_buffer->device->context_reuse > 0 &&
+      !kernel_params.pdi.empty()) {
+    // Keep the context alive across dispatches so a back-to-back run of the
+    // same PDI does not reload it (needs infinite-loop cores).
+    IREE_RETURN_AND_END_ZONE_IF_ERROR(
+        z0, iree_hal_amdxdna_device_acquire_reusable_context(
+                command_buffer->device, pdi_span, kernel_params.pdi_hash,
+                kernel_name, &context, &cu_idx));
+  } else if (num_reconfigurations == 0) {
     iree_hal_amdxdna_native_context_t* raw_context = nullptr;
     IREE_RETURN_AND_END_ZONE_IF_ERROR(
         z0, iree_hal_amdxdna_native_device_create_context(
