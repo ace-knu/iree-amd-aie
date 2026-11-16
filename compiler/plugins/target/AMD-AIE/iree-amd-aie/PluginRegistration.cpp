@@ -156,8 +156,11 @@ struct AMDAIESession
     passManager.addPass(AMDAIE::createAMDAIEPadPoolingDispatchesPass());
     // With the dispatches final, give each distinct NPU design its own column
     // range so the backend can serialize them as one PDI.
-    if (options.mergePdis)
-      passManager.addPass(AMDAIE::createAMDAIEPlanColumnsPass());
+    if (options.mergePdis) {
+      AMDAIE::AMDAIEPlanColumnsOptions planOptions;
+      planOptions.widen = options.mergePdisWiden;
+      passManager.addPass(AMDAIE::createAMDAIEPlanColumnsPass(planOptions));
+    }
   }
 
   void populateHALTargetDevices(IREE::HAL::TargetDeviceList &targets) override {

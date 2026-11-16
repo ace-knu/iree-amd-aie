@@ -181,6 +181,11 @@ def AMDAIEPlanColumns :
   let summary = "Give each distinct NPU dispatch design its own column range (amdaie.column_offset on the dispatch function), so the designs can share one PDI.";
   let constructor =
       "mlir::iree_compiler::AMDAIE::createAMDAIEPlanColumnsPass()";
+  let options = [
+    Option<"widen", "widen", "bool", /*default=*/"false",
+      "Give the columns the designs leave free to the design with the most "
+      "work per column (doubling its width, amdaie.num_cols), while it fits.">
+  ];
 }
 
 def AMDAIEShiftColumns :

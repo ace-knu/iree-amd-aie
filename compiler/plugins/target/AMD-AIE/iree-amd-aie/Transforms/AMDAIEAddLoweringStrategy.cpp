@@ -51,10 +51,14 @@ void AMDAIELoweringStrategyPass::runOnOperation() {
   ModuleOp moduleOp = getOperation();
 
   for (auto funcOp : moduleOp.getOps<FunctionOpInterface>()) {
+    // A design widened by AMDAIEPlanColumns carries its own column count.
+    uint32_t funcNumCols = numCols;
+    if (auto widthAttr = funcOp->getAttrOfType<IntegerAttr>("amdaie.num_cols"))
+      funcNumCols = widthAttr.getInt();
     // Set the strategy with default heuristics.
     if (failed(initAIELaunchConfig(funcOp, useTilePipeline,
                                    useLowerToAIEPipeline, targetDevice, numRows,
-                                   numCols, stackSize, enableAMDAIEUkernels,
+                                   funcNumCols, stackSize, enableAMDAIEUkernels,
                                    poolCoreSplit, poolColumnsPolicy))) {
       funcOp.emitOpError("failed to have a lowering configuration set for it.");
       return signalPassFailure();

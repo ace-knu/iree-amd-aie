@@ -100,7 +100,8 @@ std::unique_ptr<Pass> createAMDAIEAssignDeviceAffinitiesPass(
 std::unique_ptr<Pass> createAMDAIEResolveBufferOwnerPass();
 
 /// Give each distinct NPU dispatch design its own column range.
-std::unique_ptr<Pass> createAMDAIEPlanColumnsPass();
+std::unique_ptr<Pass> createAMDAIEPlanColumnsPass(
+    AMDAIEPlanColumnsOptions options = {});
 
 /// Move a dispatch's cores to the column range its design was given.
 std::unique_ptr<Pass> createAMDAIEShiftColumnsPass();

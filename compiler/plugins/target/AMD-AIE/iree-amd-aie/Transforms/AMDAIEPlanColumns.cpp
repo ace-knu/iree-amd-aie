@@ -10,17 +10,21 @@
 //
 // Runs in the Flow phase, once every dispatch carries its `stream.affinity`.
 // Two dispatch functions are the same design when they print the same (up to
-// their name); the i-th distinct design gets column offset
-// (i mod (array columns / design columns)) * design columns, recorded as
-// `amdaie.column_offset` on the function. AMDAIEShiftColumns reads it back in
-// codegen. Designs past the array width wrap around and share columns; the
-// merge then keeps them in PDIs of their own.
+// their name). Each design starts at the target's column count. With `widen`,
+// columns the designs leave free go to the design with the most work per
+// column (contraction MACs x dispatches / columns), doubling its width, while
+// that still fits. The designs are then laid out side by side from column 0:
+// `amdaie.column_offset` (and `amdaie.num_cols` when widened) on each function,
+// read back by AMDAIEShiftColumns and the lowering strategy in codegen. If the
+// designs do not fit the array, the i-th design wraps around to offset
+// (i mod slots) * columns and the merge keeps the overlapping ones apart.
 
 #include "iree-amd-aie/Transforms/AMDAIEDispatchRewriteUtils.h"
 #include "iree-amd-aie/Transforms/Passes.h"
 #include "iree-amd-aie/Transforms/Utils/AMDAIEUtils.h"
 #include "iree-amd-aie/aie_runtime/iree_aie_runtime.h"
 #include "iree/compiler/Dialect/Flow/IR/FlowOps.h"
+#include "mlir/Dialect/Linalg/IR/LinalgInterfaces.h"
 #include "llvm/ADT/StringMap.h"
 
 #define DEBUG_TYPE "iree-amdaie-plan-columns"
@@ -40,40 +44,111 @@ static std::string designSignature(func::FuncOp func) {
   return signature;
 }
 
+/// Multiply-accumulates of the function's contractions (static loop ranges).
+static int64_t contractionMacs(func::FuncOp func) {
+  int64_t macs = 0;
+  func.walk([&](linalg::LinalgOp op) {
+    if (!linalg::isaContractionOpInterface(op)) return;
+    int64_t n = 1;
+    for (int64_t range : op.getStaticLoopRanges()) {
+      if (ShapedType::isDynamic(range)) return;
+      n *= range;
+    }
+    macs += n;
+  });
+  return macs;
+}
+
+struct Design {
+  SmallVector<func::FuncOp> funcs;
+  int64_t dispatches = 0;
+  int64_t macs = 0;
+  int64_t cols = 0;
+};
+
 class AMDAIEPlanColumnsPass
     : public impl::AMDAIEPlanColumnsBase<AMDAIEPlanColumnsPass> {
  public:
+  AMDAIEPlanColumnsPass() = default;
+  AMDAIEPlanColumnsPass(const AMDAIEPlanColumnsOptions &options)
+      : AMDAIEPlanColumnsBase(options) {}
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     MLIRContext *ctx = &getContext();
-    llvm::StringMap<int64_t> designIndex;
-    DenseSet<Operation *> planned;
+    llvm::StringMap<size_t> designIndex;
+    SmallVector<Design> designs;
+    DenseMap<Operation *, size_t> designOfFunc;
+    int64_t designCols = 0, arrayCols = 0;
     module.walk([&](IREE::Flow::DispatchOp dispatch) {
       IREE::HAL::ExecutableTargetAttr target =
           getDispatchTarget(dispatch, module);
       if (!target) return;
       func::FuncOp func = getDispatchFunc(dispatch, module);
-      if (!func || !planned.insert(func).second) return;
+      if (!func) return;
+      auto it = designOfFunc.find(func);
+      if (it != designOfFunc.end()) {
+        designs[it->second].dispatches++;
+        return;
+      }
       std::optional<AMDAIEDevice> device = getConfigAMDAIEDevice(target);
-      std::optional<int64_t> designCols = getConfigNumColumns(target);
-      if (!device || !designCols || *designCols <= 0) return;
-      int64_t arrayCols = getDeviceModel(*device).columns();
-      int64_t slots = arrayCols / *designCols;
-      if (slots <= 1) return;
-      int64_t index =
-          designIndex.try_emplace(designSignature(func), designIndex.size())
-              .first->second;
-      int64_t offset = (index % slots) * *designCols;
-      func->setAttr("amdaie.column_offset",
-                    IntegerAttr::get(IntegerType::get(ctx, 64), offset));
+      std::optional<int64_t> cols = getConfigNumColumns(target);
+      if (!device || !cols || *cols <= 0) return;
+      designCols = *cols;
+      arrayCols = getDeviceModel(*device).columns();
+      auto [entry, inserted] =
+          designIndex.try_emplace(designSignature(func), designs.size());
+      if (inserted) {
+        designs.emplace_back();
+        designs.back().macs = contractionMacs(func);
+        designs.back().cols = designCols;
+      }
+      designs[entry->second].funcs.push_back(func);
+      designs[entry->second].dispatches++;
+      designOfFunc[func] = entry->second;
     });
+    if (designs.empty() || arrayCols / designCols <= 1) return;
+
+    int64_t used = designCols * designs.size();
+    if (widen && used <= arrayCols) {
+      // Double the widest-working design while the doubled width still fits.
+      while (true) {
+        Design *best = nullptr;
+        for (Design &d : designs) {
+          if (used + d.cols > arrayCols || d.macs == 0) continue;
+          if (!best || d.macs * d.dispatches * best->cols >
+                           best->macs * best->dispatches * d.cols)
+            best = &d;
+        }
+        if (!best) break;
+        used += best->cols;
+        best->cols *= 2;
+      }
+    }
+
+    int64_t slots = arrayCols / designCols;
+    int64_t offset = 0;
+    for (auto [index, design] : llvm::enumerate(designs)) {
+      int64_t designOffset = used <= arrayCols
+                                 ? offset
+                                 : (int64_t(index) % slots) * designCols;
+      offset += design.cols;
+      for (func::FuncOp func : design.funcs) {
+        func->setAttr("amdaie.column_offset",
+                      IntegerAttr::get(IntegerType::get(ctx, 64), designOffset));
+        if (design.cols != designCols)
+          func->setAttr("amdaie.num_cols",
+                        IntegerAttr::get(IntegerType::get(ctx, 64), design.cols));
+      }
+    }
   }
 };
 
 }  // namespace
 
-std::unique_ptr<Pass> createAMDAIEPlanColumnsPass() {
-  return std::make_unique<AMDAIEPlanColumnsPass>();
+std::unique_ptr<Pass> createAMDAIEPlanColumnsPass(
+    AMDAIEPlanColumnsOptions options) {
+  return std::make_unique<AMDAIEPlanColumnsPass>(options);
 }
 
 }  // namespace mlir::iree_compiler::AMDAIE

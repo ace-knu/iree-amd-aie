@@ -97,6 +97,7 @@ struct AMDAIEOptions {
   // See AMDAIEPlanColumns and the merge in AIETargetBackend::
   // serializeExecutable.
   bool mergePdis{false};
+  bool mergePdisWiden{false};
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -419,6 +420,14 @@ struct AMDAIEOptions {
             "context and never reloads the array between them. Needs "
             "--iree-amdaie-enable-infinite-loop-around-core-block and "
             "designs narrower than the array (--iree-amdaie-num-cols)."));
+
+    binder.opt<bool>(
+        "iree-amdaie-merge-pdis-widen", mergePdisWiden,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-merge-pdis: columns the designs leave free go "
+            "to the design with the most contraction work per column, "
+            "doubling its width while it fits."));
 
     binder.opt<bool>(
         "iree-amdaie-matmul-elementwise-fusion", matmulElementwiseFusion,
