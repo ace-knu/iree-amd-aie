@@ -97,6 +97,21 @@ std::vector<uint32_t> deriveHostPatchTableFromTransaction(
   return table;
 }
 
+std::vector<uint32_t> prependTransaction(ArrayRef<uint32_t> txn,
+                                         ArrayRef<uint32_t> prefix) {
+  // XAie_TxnHeader is 16 bytes: NumOps at byte 8, TxnSize (bytes, header
+  // included) at byte 12.
+  constexpr size_t kHeaderWords = 4;
+  assert(txn.size() >= kHeaderWords && prefix.size() >= kHeaderWords &&
+         "not a serialized transaction");
+  std::vector<uint32_t> result(txn.begin(), txn.begin() + kHeaderWords);
+  result[2] += prefix[2];
+  result[3] += prefix[3] - kHeaderWords * sizeof(uint32_t);
+  result.insert(result.end(), prefix.begin() + kHeaderWords, prefix.end());
+  result.insert(result.end(), txn.begin() + kHeaderWords, txn.end());
+  return result;
+}
+
 void TransactionBuilder::clearAndInitialize() {
   instructions.clear();
   // Setup txn header.
@@ -323,6 +338,14 @@ LogicalResult TransactionBuilder::appendPushToQueueOp(
   return configurePushToBdQueue(deviceModel, tileLoc, channel, direction, bdId,
                                 repeatCount, issueToken,
                                 /*enableOutofOrder=*/false);
+}
+
+LogicalResult TransactionBuilder::appendDataMemWrite(
+    uint32_t col, uint32_t row, uint32_t addr, ArrayRef<uint32_t> words) {
+  TRY_XAIE_API_LOGICAL_RESULT(XAie_DataMemBlockWrite, &deviceModel.devInst,
+                              XAie_TileLoc(col, row), addr, words.data(),
+                              words.size() * sizeof(uint32_t));
+  return success();
 }
 
 LogicalResult TransactionBuilder::appendWriteBdOp(

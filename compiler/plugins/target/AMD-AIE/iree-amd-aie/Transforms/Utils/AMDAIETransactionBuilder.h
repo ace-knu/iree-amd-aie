@@ -41,6 +41,10 @@ class TransactionBuilder {
                                     uint32_t channel, uint32_t bdId,
                                     uint32_t repeatCount, bool issueToken);
 
+  /// Writes `words` into the data memory of tile (`col`, `row`) at `addr`.
+  LogicalResult appendDataMemWrite(uint32_t col, uint32_t row, uint32_t addr,
+                                   ArrayRef<uint32_t> words);
+
   LogicalResult appendWriteBdOp(
       uint32_t col, uint32_t row, uint32_t bdId, uint32_t bufferLength,
       uint32_t bufferOffset, bool enablePacket, uint32_t packetId,
@@ -72,6 +76,11 @@ class TransactionBuilder {
 /// understanding the transaction format.
 std::vector<uint32_t> deriveHostPatchTableFromTransaction(
     ArrayRef<uint32_t> txn);
+
+/// The serialized transaction `txn` with the operations of the serialized
+/// transaction `prefix` run first (one header, op counts and sizes added).
+std::vector<uint32_t> prependTransaction(ArrayRef<uint32_t> txn,
+                                         ArrayRef<uint32_t> prefix);
 
 }  // namespace mlir::iree_compiler::AMDAIE
 

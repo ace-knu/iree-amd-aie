@@ -30,6 +30,10 @@
 // Only scalar tails are rewritten (the core's elementwise tails are scalar
 // loops by the time they reach here); anything else is left to the float
 // lowering.
+//
+// With `tagLift`, the constants that depend on S (M, n, 2^n - 1 and 2^(n-1))
+// are marked amdaie.lift, so that AMDAIELiftCoreConstants moves them to data
+// memory and same-shaped dispatches of different scales share core code.
 
 #include <cmath>
 #include <limits>
@@ -118,8 +122,10 @@ static bool chooseMultiplierAndShift(double scale, int64_t &multiplier,
 }
 
 struct RequantToInteger : public RewritePattern {
-  RequantToInteger(MLIRContext *context)
-      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, context) {}
+  RequantToInteger(MLIRContext *context, bool tagLift)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/1, context),
+        tagLift(tagLift) {}
+  bool tagLift;
 
   LogicalResult matchAndRewrite(Operation *op,
                                 PatternRewriter &rewriter) const override {
@@ -196,17 +202,26 @@ struct RequantToInteger : public RewritePattern {
     auto c64 = [&](int64_t v) -> Value {
       return rewriter.create<arith::ConstantIntOp>(loc, i64, v);
     };
+    // A constant that depends on the scale, marked for lifting.
+    auto scaleC64 = [&](int64_t v) -> Value {
+      Value c = c64(v);
+      if (tagLift)
+        c.getDefiningOp()->setAttr("amdaie.lift", rewriter.getUnitAttr());
+      return c;
+    };
     Value wide = accSigned ? rewriter.create<arith::ExtSIOp>(loc, i64, acc)
                                  .getResult()
                            : rewriter.create<arith::ExtUIOp>(loc, i64, acc)
                                  .getResult();
-    Value product = rewriter.create<arith::MulIOp>(loc, wide, c64(multiplier));
+    Value product =
+        rewriter.create<arith::MulIOp>(loc, wide, scaleC64(multiplier));
     // The arithmetic shift floors, so the remainder is in [0, 2^n) for either
     // sign and round-half-to-even reads the same way for both.
-    Value quotient = rewriter.create<arith::ShRSIOp>(loc, product, c64(shift));
+    Value quotient =
+        rewriter.create<arith::ShRSIOp>(loc, product, scaleC64(shift));
     Value remainder = rewriter.create<arith::AndIOp>(
-        loc, product, c64((int64_t{1} << shift) - 1));
-    Value half = c64(int64_t{1} << (shift - 1));
+        loc, product, scaleC64((int64_t{1} << shift) - 1));
+    Value half = scaleC64(int64_t{1} << (shift - 1));
     Value pastHalf = rewriter.create<arith::CmpIOp>(
         loc, arith::CmpIPredicate::sgt, remainder, half);
     Value atHalf = rewriter.create<arith::CmpIOp>(
@@ -232,9 +247,14 @@ class AMDAIEIntegerRequantizationPass
     : public impl::AMDAIEIntegerRequantizationBase<
           AMDAIEIntegerRequantizationPass> {
  public:
+  AMDAIEIntegerRequantizationPass() = default;
+  AMDAIEIntegerRequantizationPass(
+      const AMDAIEIntegerRequantizationOptions &options)
+      : AMDAIEIntegerRequantizationBase(options) {}
+
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<RequantToInteger>(&getContext());
+    patterns.add<RequantToInteger>(&getContext(), tagLift);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
       return signalPassFailure();
   }
@@ -242,8 +262,9 @@ class AMDAIEIntegerRequantizationPass
 
 }  // namespace
 
-std::unique_ptr<Pass> createAMDAIEIntegerRequantizationPass() {
-  return std::make_unique<AMDAIEIntegerRequantizationPass>();
+std::unique_ptr<Pass> createAMDAIEIntegerRequantizationPass(
+    AMDAIEIntegerRequantizationOptions options) {
+  return std::make_unique<AMDAIEIntegerRequantizationPass>(options);
 }
 
 }  // namespace mlir::iree_compiler::AMDAIE

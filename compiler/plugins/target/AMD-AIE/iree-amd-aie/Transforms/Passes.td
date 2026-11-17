@@ -138,6 +138,12 @@ def AMDAIEIntegerRequantization :
   let summary = "Rewrite constant-scale float requantization tails (int -> scale -> roundeven -> clamp -> int) as integer multiply, shift and clamp.";
   let constructor =
       "mlir::iree_compiler::AMDAIE::createAMDAIEIntegerRequantizationPass()";
+  let options = [
+    Option<"tagLift", "tag-lift", "bool", /*default=*/"false",
+      "Mark the constants that depend on the scale (multiplier, shift and "
+      "the masks derived from it) with amdaie.lift, for "
+      "AMDAIELiftCoreConstants.">
+  ];
 }
 
 def AMDAIEExpandRoundEven :
@@ -196,7 +202,10 @@ def AMDAIEPlanColumns :
       "Overrides widen; widths overrides it.">,
     Option<"costTable", "cost-table", "std::string", /*default=*/"\"\"",
       "Comma-separated JSON files of measured steady times per MxKxN and "
-      "width, used by auto before the roofline.">
+      "width, used by auto before the roofline.">,
+    Option<"liftConstants", "lift-constants", "bool", /*default=*/"false",
+      "Count dispatches that differ only in scalar f32 constants as one "
+      "design (their constants are lifted out of the core code).">
   ];
 }
 
@@ -205,6 +214,21 @@ def AMDAIEShiftColumns :
   let summary = "Move a dispatch's cores to the column range in amdaie.column_offset (runs before tile assignment, which follows the cores).";
   let constructor =
       "mlir::iree_compiler::AMDAIE::createAMDAIEShiftColumnsPass()";
+}
+
+def AMDAIELiftCoreConstants :
+    Pass<"iree-amdaie-lift-core-constants", "ModuleOp"> {
+  let summary = "Move the i64 constants of each AIE core marked amdaie.lift (requantization multipliers and shifts) into a buffer in its data memory (amdaie.lifted_values), loaded at the start of every run, so that dispatches differing only in such constants get the same core code.";
+  let dependentDialects = ["::mlir::memref::MemRefDialect"];
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIELiftCoreConstantsPass()";
+}
+
+def AMDAIEWriteLiftedConstants :
+    Pass<"iree-amdaie-write-lifted-constants", "ModuleOp"> {
+  let summary = "Prepend to each device's npu instructions a data memory write of every buffer with amdaie.lifted_values (after buffer address assignment).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEWriteLiftedConstantsPass()";
 }
 
 def AMDAIEResolveBufferOwner :

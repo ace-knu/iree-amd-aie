@@ -10,7 +10,8 @@
 //
 // Runs in the Flow phase, once every dispatch carries its `stream.affinity`.
 // Two dispatch functions are the same design when they print the same (up to
-// their name). Each function gets `amdaie.column_offset` (and
+// their name, and with `liftConstants` up to their scalar f32 constants, which
+// AMDAIELiftCoreConstants moves out of the core code). Each function gets `amdaie.column_offset` (and
 // `amdaie.num_cols`), read back by AMDAIEShiftColumns and the lowering
 // strategy in codegen. Modes, in order of precedence:
 //   widths - explicit column count per design (experiment).
@@ -33,6 +34,8 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
 
+#include <regex>
+
 #define DEBUG_TYPE "iree-amdaie-plan-columns"
 
 namespace mlir::iree_compiler::AMDAIE {
@@ -50,14 +53,22 @@ constexpr double kT0 = 0.1, kPeak = 0.2, kWeightBw = 0.004, kActBw = 0.008,
 /// PDI reload (ms) when execution enters a group of `cols` columns.
 static double reloadMs(int64_t cols) { return 0.06 + 0.24 * cols; }
 
-/// The function printed under a fixed name: equal for equal designs.
-static std::string designSignature(func::FuncOp func) {
+/// The function printed under a fixed name: equal for equal designs. With
+/// `ignoreF32Constants`, scalar f32 constant values are left out.
+static std::string designSignature(func::FuncOp func,
+                                   bool ignoreF32Constants) {
   StringAttr name = func.getSymNameAttr();
   func.setSymName("__amdaie_design");
   std::string signature;
   llvm::raw_string_ostream os(signature);
   func->print(os, OpPrintingFlags().useLocalScope());
   func.setSymNameAttr(name);
+  if (ignoreF32Constants) {
+    static const std::regex f32Constant(
+        R"(arith\.constant [^:\n]+ : f32\b)");
+    signature =
+        std::regex_replace(signature, f32Constant, "arith.constant ? : f32");
+  }
   return signature;
 }
 
@@ -292,7 +303,8 @@ void AMDAIEPlanColumnsPass::runOnOperation() {
     designCols = *cols;
     arrayCols = getDeviceModel(*device).columns();
     auto [entry, inserted] =
-        designIndex.try_emplace(designSignature(func), designs.size());
+        designIndex.try_emplace(designSignature(func, liftConstants),
+                                    designs.size());
     if (inserted) {
       designs.emplace_back();
       designs.back().cols = designCols;

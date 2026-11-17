@@ -135,6 +135,31 @@ NPU 디스패치 구성 비교(지난주 elementwise vs 지금 cheap, 디스패�
   층별 scale 상수가 디스패치 코드에 박혀 96 개 디스패치가 모두 다른 설계라서 PDI 가 15 개로 갈린다.
   bf16(설계 6 개, PDI 1 개, 31 ms)과의 차이가 이것이다. 다음 일: scale 상수를 디스패치 밖(런타임 인자)으로 빼서 층끼리 설계 공유.
 
+## 7.1 층별 재양자화 상수 빼기 (`--iree-amdaie-lift-core-constants`, 11/17)
+
+층마다 다른 재양자화 scale 이 코어 코드에 즉치값으로 박혀 같은 모양의 디스패치도 PDI 가 달랐다.
+
+- `AMDAIEIntegerRequantization` 을 코어 lowering 앞쪽에서 한 번 더 돌려 f32 scale 을 정수 곱셈 계수 M 과
+  시프트 n 으로 바꾸고, scale 에 따라 달라지는 상수(M, n, 2^n-1, 2^(n-1))에 `amdaie.lift` 를 단다.
+  (f32 상수를 그대로 빼면 정수화가 막혀 소프트 float 나눗셈이 남는다: .text 4.5 -> 7.5 KB.)
+- `AMDAIELiftCoreConstants`: 코어마다 i64 버퍼(`lifted_<col>_<row>`, 데이터 메모리)를 만들고 상수를 그 버퍼 load 로
+  바꾼다. load 는 값을 쓰는 linalg.generic 바로 앞에 둔다. 무한 루프 시작에 두면 코어가 이전 실행을 끝내자마자
+  다음 디스패치가 값을 쓰기 전에 읽어 한 층 앞의 값을 쓴다(corr 0.013 이 그 증상).
+- `AMDAIEWriteLiftedConstants`: 버퍼 주소가 정해진 뒤, 각 버퍼에 값을 쓰는 BlockWrite 를 디스패치의
+  npu 명령열(txn) 맨 앞에 붙인다. 코어당 32 바이트(+16 바이트 헤더).
+- PlanColumns 는 f32 상수만 다른 디스패치를 같은 설계로 센다.
+
+FC2 두 층(104, 117) 단독 컴파일: 코어 ELF, CDO, PDI 가 바이트 동일, .text 4464 -> 4976 바이트.
+
+| BERT int8 S=32 (GELU 만 CPU, 1 열 + 자동 합치기) | exec | 고유 PDI | NPU 재적재 | 정확도 |
+|---|---:|---:|---|---|
+| 상수 그대로 | 76.4 ms | 15 | 15 번, 43 ms | corr 0.82876 |
+| 상수 빼기 | **57.9 ms** | 2 | 5 번, 13 ms | corr 0.82876, maxabs 1.09 (같음) |
+
+남은 재적재 5 번: Q/K/V 프로젝션의 bias 접기 행 수가 층마다 달라(K=800 과 832) 2 개 층의 프로젝션이 다른
+설계가 된다. 같은 모양의 contraction 끼리 접는 행 수를 맞추면 1 PDI 가 된다.
+나머지 NPU 시간은 디스패치당 약 0.6 ms(1 열, bf16 표로 계획) — int8 측정표가 다음.
+
 ## 8. 남은 것
 
 - CPU 경계 비용을 이기종 배정 비용 함수에 넣기(재양자화를 CPU 로 빼는 것도 지금은 규칙이지 비용 판단이 아님).

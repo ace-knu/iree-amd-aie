@@ -20,7 +20,7 @@ void addAMDAIEObjectFifoLoweringPasses(
     bool enableCoalescingLoops, bool enableCollapsingUnitDims,
     OutliningStrategy enableFunctionOutlining, int outliningLoopInCallCount,
     bool insertLoopAroundCoreBlock, uint32_t numCols, bool emitCtrlPkt,
-    uint32_t coreStackSize, bool reprogramDmas);
+    uint32_t coreStackSize, bool reprogramDmas, bool liftCoreConstants = false);
 
 /// Add passes to lower from MLIR-AIR through AIE. This is
 /// currently the default passes used for lowering after IREEs tiling.
@@ -32,7 +32,8 @@ void addMLIRAIRLoweringPasses(OpPassManager &passManager, AMDAIEDevice device,
 /// Add lowering passes from MLIR-AIE. This is
 /// currently the default passes used for lowering from AIE dialect.
 void addMLIRAIELoweringPasses(OpPassManager &passManager,
-                              TilePassPipeline useTilePipeline);
+                              TilePassPipeline useTilePipeline,
+                              bool liftCoreConstants = false);
 
 /// Populates passes needed to lower linalg/arith/math ops to LLVM dialect via
 /// the structured ops path. The pass manager `pm` here operate on the module
@@ -46,7 +47,8 @@ void buildAMDAIETransformPassPipeline(
     bool enableCollapsingUnitDims, OutliningStrategy enableFunctionOutlining,
     int outliningLoopInCallCount, bool insertLoopAroundCoreBlock,
     bool emitCtrlPkt, uint32_t coreStackSize, bool reprogramDmas,
-    PoolCoreSplit poolCoreSplit, PoolColumnsPolicy poolColumnsPolicy);
+    PoolCoreSplit poolCoreSplit, PoolColumnsPolicy poolColumnsPolicy,
+    bool liftCoreConstants = false);
 
 /// Populates passes needed to lower the IR via a Pack-Peel based approach.
 void addPackPeelBasedPassPipeline(OpPassManager &passManager,
@@ -106,6 +108,14 @@ std::unique_ptr<Pass> createAMDAIEPlanColumnsPass(
 /// Move a dispatch's cores to the column range its design was given.
 std::unique_ptr<Pass> createAMDAIEShiftColumnsPass();
 
+/// Move the i64 constants marked amdaie.lift of each AIE core into its data
+/// memory.
+std::unique_ptr<Pass> createAMDAIELiftCoreConstantsPass();
+
+/// Write the constants moved by AMDAIELiftCoreConstants from the npu
+/// instructions.
+std::unique_ptr<Pass> createAMDAIEWriteLiftedConstantsPass();
+
 /// Expand arith float min/max ops into compare + select.
 std::unique_ptr<Pass> createAMDAIEExpandFloatMinMaxPass();
 
@@ -113,7 +123,8 @@ std::unique_ptr<Pass> createAMDAIEExpandFloatMinMaxPass();
 std::unique_ptr<Pass> createAMDAIEExpandRoundEvenPass();
 
 /// Rewrite constant-scale float requantization tails as integer arithmetic.
-std::unique_ptr<Pass> createAMDAIEIntegerRequantizationPass();
+std::unique_ptr<Pass> createAMDAIEIntegerRequantizationPass(
+    AMDAIEIntegerRequantizationOptions options = {});
 
 /// Replace transcendental math ops with polynomial approximations.
 std::unique_ptr<Pass> createAMDAIEApproximateMathFunctionsPass();

@@ -101,6 +101,7 @@ struct AMDAIEOptions {
   std::string mergePdisWidths;
   bool mergePdisAuto{false};
   std::string mergePdisCostTable;
+  bool liftCoreConstants{false};
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -454,6 +455,16 @@ struct AMDAIEOptions {
             "Comma-separated JSON files of measured steady dispatch times "
             "(arrays of {m, k, n, \"1\", \"2\", \"4\", \"8\"} in ms) used by "
             "--iree-amdaie-merge-pdis-auto before its roofline estimate."));
+
+    binder.opt<bool>(
+        "iree-amdaie-lift-core-constants", liftCoreConstants,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Move the per-layer int8 requantization multipliers and shifts of "
+            "each core into its data memory, written by each "
+            "dispatch's npu instructions, so that dispatches differing only in "
+            "them share core code and PDI bytes. With --iree-amdaie-merge-pdis, "
+            "such dispatches also count as one design."));
 
     binder.opt<bool>(
         "iree-amdaie-matmul-elementwise-fusion", matmulElementwiseFusion,

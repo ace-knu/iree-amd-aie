@@ -162,6 +162,7 @@ struct AMDAIESession
       planOptions.widths = options.mergePdisWidths;
       planOptions.autoPlan = options.mergePdisAuto;
       planOptions.costTable = options.mergePdisCostTable;
+      planOptions.liftConstants = options.liftCoreConstants;
       passManager.addPass(AMDAIE::createAMDAIEPlanColumnsPass(planOptions));
     }
   }
