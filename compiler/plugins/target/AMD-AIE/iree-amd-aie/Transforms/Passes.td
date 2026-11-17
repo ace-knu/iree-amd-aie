@@ -121,7 +121,8 @@ def AMDAIEAnnotateRootDevices :
       "Which non-root ops dispatch region formation may fuse into an NPU "
       "root's dispatch (dispatch_creation.fusable_devices): none, "
       "elementwise (every all-parallel linalg.generic), or "
-      "cheap-elementwise (those without a transcendental math op).">
+      "cheap-elementwise (those without a transcendental math op; rounding "
+      "ops such as roundeven count as cheap).">
   ];
 }
 

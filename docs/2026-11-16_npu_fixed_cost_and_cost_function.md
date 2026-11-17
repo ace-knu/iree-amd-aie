@@ -20,7 +20,7 @@ topic: NPU 디스패치 고정비(PDI 재적재)를 없애는 4 단계, 열 수�
 | 단계 | 내용 | 플래그 |
 |---|---|---|
 | 1 | 코어 무한 루프 + PDI 바이트 키 컨텍스트 LRU | `--iree-amdaie-enable-infinite-loop-around-core-block=true`, 런타임 `--amdxdna_context_reuse=8` |
-| 2 | 초월 함수(erf 등) epilogue 를 CPU 로 | `--iree-amdaie-root-placement-npu-fusion=cheap-elementwise` (스크립트 `--epilogue cheap`) |
+| 2 | 초월 함수(erf 등) epilogue 를 CPU 로(반올림류는 NPU 에 남김) | `--iree-amdaie-root-placement-npu-fusion=cheap-elementwise` (스크립트 `--epilogue cheap`) |
 | 3 | 디스패치를 좁은 열로 | `--iree-amdaie-num-cols=1` |
 | 4 | 설계마다 다른 열에 놓고 PDI 하나로 합침 | `--iree-amdaie-merge-pdis` (+ `-widen`, `-widths=`) |
 
@@ -105,19 +105,35 @@ NPU matmul 16 개 체인 vs 그 사이마다 CPU 디스패치(exp) 1 개씩(`_lo
   `buffer.cc:247` assertion(amdxdna 버퍼가 아닌 버퍼)으로 죽는다(별도 버그).
 - BERT bf16 은 CPU 디스패치 126 개 x 0.38 ms ~ 48 ms 로 trace 호스트 시간(약 43 ms)과 맞는다. 다음 병목.
 
-## 7. int8
+## 7. int8 (11/17 정정)
 
-`--epilogue cheap` 이 int8 재양자화(`math.roundeven` 등)도 CPU 로 보낸다. NPU 디스패치가 순수 i8 matmul 만 남아
-층별 상수가 PDI 에서 빠진다(상수 스트리밍 없이 해결). FC1 프로그램 메모리 초과도 사라졌다.
+11/16 에 적은 "cheap 이 int8 을 해결" 은 틀렸다. 당시 cheap 규칙은 math 연산이 있는 epilogue 를 모두 CPU 로 보내서
+재양자화(`math.roundeven`)까지 빠졌고, NPU 는 i32 를 내는 맨 matmul 만 남았다(에필로그 소실, 지난주와 다른 구성).
+
+고친 것:
+- cheap 규칙에서 반올림류(roundeven, round, floor, ceil, trunc)는 cheap 으로 본다. GELU(erf) 만 CPU 로 간다.
+- CPU 로 보낸 초월 함수 epilogue 에 `amdaie.host_epilogue` 를 달고, bias 접기(`AMDAIEFoldBiasIntoReduction`)는
+  그것을 NPU 에 붙은 것처럼 본다. 안 그러면 GELU 가 CPU 로 가는 순간 FC2 의 bias 가 K 로 접히고
+  재양자화가 빠져 FC2 구성까지 바뀐다.
+
+NPU 디스패치 구성 비교(지난주 elementwise vs 지금 cheap, 디스패치 함수의 linalg/arith/math 연산열, `_local/fixedcost/sig.py`):
+96 = 96, 84 개 동일. 다른 것은 FC1 12 개뿐이다.
+- 지난주 FC1: matmul(bias 를 K 로 접음, K=800) + bias + GELU + 재양자화
+- 지금 FC1: matmul(K=768) + 재양자화. 역양자화 + bias + GELU + 재양자화는 CPU 디스패치 1 개(층마다 +1).
 
 | BERT int8 S=32 | exec | 고유 PDI | NPU / CPU 디스패치 | 정확도 |
 |---|---:|---:|---|---|
-| rp-on-dev | 279 ms | 96 | 96 / 88 | corr 0.82 |
-| + 무한 루프 | 컴파일 실패(FC1 20.5 KB) | | | |
-| + cheap + 재사용 (8 열) | 209 ms | 7 | 96 / 232 | corr 1.00000 |
-| + 1 열 + 자동 PDI 합치기 | **26.4 ms** | 1 | 96 / 208 | corr 1.00000 (CPU 참조와 바이트 동일) |
+| rp-on-dev (지난주) | 279 ms | 96 | 96 / 88 | corr 0.82145 |
+| 지난주 구성 + 무한 루프 8 열 | 컴파일 실패(FC1 20.5 KB) | | | |
+| 지난주 구성 + 1 열 + 자동 합치기 | 255 ms | 15 | 96 / 64 | corr 0.82145 (FC1+GELU 1 열 15~18 ms x 12) |
+| 지난주 구성 + 4 열 | 232 ms | 96 | 96 / 64 | corr 0.82145 (FC1+GELU 9 ms) |
+| GELU 만 CPU + 재사용 (8 열) | 226 ms | 96 | 96 / 100 | corr 0.82876 |
+| GELU 만 CPU + 1 열 + 자동 합치기 | **76.4 ms** | 15 | 96 / 76 | corr 0.82876 |
 
-`--iree-flow-inline-constants-max-byte-length=0` 은 차이 없음(cheap 이 이미 상수를 밖으로 뺌).
+- corr 이 0.82145 -> 0.82876 으로 바뀐 것은 FC1 의 bias 접기가 없어져 원래 모델의 재양자화 한 단계가 살아났기 때문.
+- 76.4 ms 의 NPU 77 ms 중 43 ms 가 PDI 재적재 15 번(약 2.9 ms/번), 나머지가 계산.
+  층별 scale 상수가 디스패치 코드에 박혀 96 개 디스패치가 모두 다른 설계라서 PDI 가 15 개로 갈린다.
+  bf16(설계 6 개, PDI 1 개, 31 ms)과의 차이가 이것이다. 다음 일: scale 상수를 디스패치 밖(런타임 인자)으로 빼서 층끼리 설계 공유.
 
 ## 8. 남은 것
 

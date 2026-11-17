@@ -653,13 +653,18 @@ enum class Placement { Device, Elsewhere, Unknown };
 /// (through other such ops) the result of one and no other root's result.
 /// An elementwise op that also reads another root's result (e.g. a
 /// LayerNorm's last step, reading its reduction) joins that root instead.
+/// An epilogue left to the host only for its transcendental ops
+/// (amdaie.host_epilogue, cheap-elementwise) is placed as if it were fusable,
+/// so that its neighbors (FC2 after GELU) are formed as with plain
+/// elementwise fusion.
 static Placement placementOf(Operation *op, Attribute device, int depth = 0) {
   if (Attribute rootDevice = op->getAttr(kRootDevice))
     return rootDevice == device ? Placement::Device : Placement::Elsewhere;
   if (op->hasAttr("amdaie.root")) return Placement::Elsewhere;
   auto generic = dyn_cast<linalg::GenericOp>(op);
   if (!generic || generic.getNumParallelLoops() != generic.getNumLoops() ||
-      !IREE::Flow::isFusableOnDevice(device, generic))
+      (!IREE::Flow::isFusableOnDevice(device, generic) &&
+       !generic->hasAttr("amdaie.host_epilogue")))
     return Placement::Elsewhere;
   if (depth > 8) return Placement::Unknown;
   Placement result = Placement::Unknown;

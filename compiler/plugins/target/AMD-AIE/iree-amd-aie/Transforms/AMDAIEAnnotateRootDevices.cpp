@@ -83,13 +83,15 @@ static bool hasMatmulInstruction(linalg::LinalgOp op,
 }
 
 /// True if the generic's body has a math op that the NPU runs as scalar code
-/// (erf, exp, tanh, log, sqrt, ...). abs, fma and copysign are cheap.
+/// (erf, exp, tanh, log, sqrt, ...). abs, fma, copysign and the rounding ops
+/// (an int8 requantization's roundeven) are cheap.
 static bool hasTranscendentalOp(linalg::GenericOp genericOp) {
   return genericOp.getBody()
       ->walk([](Operation *op) {
         if (isa<math::MathDialect>(op->getDialect()) &&
-            !isa<math::AbsFOp, math::AbsIOp, math::FmaOp, math::CopySignOp>(
-                op))
+            !isa<math::AbsFOp, math::AbsIOp, math::FmaOp, math::CopySignOp,
+                 math::RoundEvenOp, math::RoundOp, math::FloorOp, math::CeilOp,
+                 math::TruncOp>(op))
           return WalkResult::interrupt();
         return WalkResult::advance();
       })
@@ -189,9 +191,15 @@ void AMDAIEAnnotateRootDevicesPass::runOnOperation() {
     if (kind.empty()) {
       auto genericOp = dyn_cast<linalg::GenericOp>(op);
       if (npuOnly && fuseElementwise && genericOp &&
-          genericOp.getNumLoops() == genericOp.getNumParallelLoops() &&
-          !(skipTranscendental && hasTranscendentalOp(genericOp)))
-        op->setAttr("dispatch_creation.fusable_devices", npuOnly);
+          genericOp.getNumLoops() == genericOp.getNumParallelLoops()) {
+        // A transcendental epilogue left to the host is marked, so that the
+        // passes deciding how its neighbors are formed (bias folding) see it
+        // as they would with plain elementwise fusion.
+        if (skipTranscendental && hasTranscendentalOp(genericOp))
+          op->setAttr("amdaie.host_epilogue", UnitAttr::get(ctx));
+        else
+          op->setAttr("dispatch_creation.fusable_devices", npuOnly);
+      }
       return;
     }
     op->setAttr("amdaie.root", StringAttr::get(ctx, kind));
