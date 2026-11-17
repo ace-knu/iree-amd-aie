@@ -51,7 +51,10 @@
 //     same rounding the demoted weights already have, as in the Flow-phase
 //     fold on dev (AMDAIEFoldBiasIntoContractionDispatches).
 // Contractions that share an activation get the same B (the largest), so the
-// padded activation is shared too. The new K is rounded up to the pack-peel
+// padded activation is shared too. Contractions of the same shape (the same
+// projection in every layer) get the same padded K as well, so that they stay
+// one design (one core program, one PDI) though their biases need different
+// B. The new K is rounded up to the pack-peel
 // reduction tile (the K multiple AMDAIEPadContractionDispatches pads
 // contractions to, so that pass has nothing left to pad on K): the extra
 // columns are 1 in the activation and 0 in the weight, so they add
@@ -78,6 +81,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/StringMap.h"
 
 #include <cmath>
 
@@ -773,6 +777,30 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
     int64_t k =
         cast<RankedTensorType>(key.first.getType()).getDimSize(key.second);
     rows = (k + rows + kTile - 1) / kTile * kTile - k;
+  }
+  // Then the largest padded K among contractions of the same shape.
+  auto shapeKey = [](Candidate &c) {
+    std::string key;
+    llvm::raw_string_ostream os(key);
+    os << c.contraction->getName() << " "
+       << c.contraction.getDpsInputOperand(c.activationIdx)->get().getType()
+       << " " << c.activationKDim << " "
+       << c.contraction.getDpsInputOperand(c.weightIdx)->get().getType()
+       << " " << c.weightKDim;
+    return key;
+  };
+  llvm::StringMap<int64_t> rowsPerShape;
+  for (Candidate &c : candidates) {
+    int64_t &rows = rowsPerShape[shapeKey(c)];
+    rows = std::max(rows, rowsPerActivation[Key{
+        c.contraction.getDpsInputOperand(c.activationIdx)->get(),
+        c.activationKDim}]);
+  }
+  for (Candidate &c : candidates) {
+    int64_t &rows = rowsPerActivation[Key{
+        c.contraction.getDpsInputOperand(c.activationIdx)->get(),
+        c.activationKDim}];
+    rows = std::max(rows, rowsPerShape[shapeKey(c)]);
   }
 
   IRRewriter rewriter(&getContext());
