@@ -101,7 +101,8 @@ bool isUnaryElementwiseEpilogue(Operation *op, Value result);
 /// Matches the elementwise i32 -> i8 `linalg.generic` of a plain int8
 /// requantization with a zero zero point,
 ///   q = clamp(roundeven(sitofp(in) * scale), -128, 127)
-/// (the scale as any chain of constant multiplies and divides): the scale.
+/// (the scale as any chain of constant multiplies and divides), possibly
+/// followed by requantizations of q with scale 1 (identities): the scale.
 std::optional<double> matchRequant(Operation *op);
 
 /// The scales of an int8 GELU epilogue, see `matchGeluRequant`.

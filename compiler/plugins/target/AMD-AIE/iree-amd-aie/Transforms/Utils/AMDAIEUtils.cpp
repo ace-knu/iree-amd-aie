@@ -173,19 +173,10 @@ static std::optional<std::pair<Value, double>> matchScale(Value value) {
   return std::nullopt;
 }
 
-/// The requantization tail of an elementwise i32 -> i8 generic's body,
-///   roundeven(v) [+ zp] -> clamp(-128, 127) -> fptosi
+/// The requantization tail ending in `q`,
+///   roundeven(v) [+ zp] -> clamp(-128, 127) -> fptosi (i8)
 /// with an integer constant zp: v and zp.
-static std::optional<std::pair<Value, double>> matchRequantTail(
-    Operation *op) {
-  auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
-  if (!genericOp || !linalg::isElementwise(genericOp) ||
-      genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
-    return std::nullopt;
-  Block *body = genericOp.getBody();
-  if (!body->getArgument(0).getType().isInteger(32) ||
-      !body->getArgument(1).getType().isInteger(8))
-    return std::nullopt;
+static std::optional<std::pair<Value, double>> matchRequantTailOf(Value q) {
   auto constantOf = [](Value v) -> std::optional<double> {
     FloatAttr attr;
     if (!matchPattern(v, m_Constant(&attr))) return std::nullopt;
@@ -200,9 +191,8 @@ static std::optional<std::pair<Value, double>> matchRequantTail(
     return nullptr;
   };
 
-  auto fptosi = dyn_cast_if_present<arith::FPToSIOp>(
-      body->getTerminator()->getOperand(0).getDefiningOp());
-  if (!fptosi) return std::nullopt;
+  auto fptosi = q.getDefiningOp<arith::FPToSIOp>();
+  if (!fptosi || !fptosi.getType().isInteger(8)) return std::nullopt;
   Value v = bound(fptosi.getIn().getDefiningOp<arith::MinimumFOp>(), 127.0);
   if (!v) return std::nullopt;
   v = bound(v.getDefiningOp<arith::MaximumFOp>(), -128.0);
@@ -220,21 +210,47 @@ static std::optional<std::pair<Value, double>> matchRequantTail(
   return std::make_pair(roundOp.getOperand(), zeroPoint);
 }
 
-std::optional<double> matchRequant(Operation *op) {
-  std::optional<std::pair<Value, double>> tail = matchRequantTail(op);
-  if (!tail || tail->second != 0.0) return std::nullopt;
-  Value v = tail->first;
-  double scale = 1.0;
-  while (std::optional<std::pair<Value, double>> step = matchScale(v)) {
-    scale *= step->second;
-    v = step->first;
-  }
-  auto sitofp = v.getDefiningOp<arith::SIToFPOp>();
-  Block *body = cast<linalg::GenericOp>(op).getBody();
-  if (!sitofp || sitofp.getIn() != body->getArgument(0) || scale <= 0.0 ||
-      !std::isfinite(scale))
+/// The requantization tail of an elementwise i32 -> i8 generic's body: see
+/// `matchRequantTailOf`.
+static std::optional<std::pair<Value, double>> matchRequantTail(
+    Operation *op) {
+  auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
+  if (!genericOp || !linalg::isElementwise(genericOp) ||
+      genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
     return std::nullopt;
-  return scale;
+  Block *body = genericOp.getBody();
+  if (!body->getArgument(0).getType().isInteger(32) ||
+      !body->getArgument(1).getType().isInteger(8))
+    return std::nullopt;
+  return matchRequantTailOf(body->getTerminator()->getOperand(0));
+}
+
+std::optional<double> matchRequant(Operation *op) {
+  if (!matchRequantTail(op)) return std::nullopt;
+  Block *body = cast<linalg::GenericOp>(op).getBody();
+  // From the yielded value back: requantizations, of which all but the first
+  // (of the i32 input) must be identities on i8 (q * s / s, a quantize-
+  // dequantize pair the model has around a reshape): with |q| <= 128, q * s / s
+  // is within an ulp of q in f32, so it rounds back to q, and the clamp keeps
+  // it.
+  Value q = body->getTerminator()->getOperand(0);
+  while (true) {
+    std::optional<std::pair<Value, double>> tail = matchRequantTailOf(q);
+    if (!tail || tail->second != 0.0) return std::nullopt;
+    Value v = tail->first;
+    double scale = 1.0;
+    while (std::optional<std::pair<Value, double>> step = matchScale(v)) {
+      scale *= step->second;
+      v = step->first;
+    }
+    auto sitofp = v.getDefiningOp<arith::SIToFPOp>();
+    if (!sitofp || scale <= 0.0 || !std::isfinite(scale)) return std::nullopt;
+    if (sitofp.getIn() == body->getArgument(0)) return scale;
+    if (!sitofp.getIn().getType().isInteger(8) ||
+        std::abs(scale - 1.0) > 1e-6)
+      return std::nullopt;
+    q = sitofp.getIn();
+  }
 }
 
 std::optional<GeluRequant> matchGeluRequant(Operation *op) {
