@@ -270,18 +270,27 @@ static std::optional<std::pair<Value, double>> matchRequantTail(
 std::optional<RequantMatch> matchRequant(Operation *op) {
   if (!isI32ToI8Elementwise(op)) return std::nullopt;
   Block *body = cast<linalg::GenericOp>(op).getBody();
-  // From the yielded value back: requantizations, of which all but the first
-  // (of the i32 input) must be identities on i8 (q * s / s, a quantize-
-  // dequantize pair the model has around a reshape): with |q| <= 128, q * s / s
-  // is within an ulp of q in f32, so it rounds back to q, and the clamp keeps
-  // it.
-  // The last one (the yielded value) may end in a ReLU.
+  // From the yielded value back: requantizations, the first of the i32 input
+  // and each later one of the i8 result of the one before, with any of them
+  // ending in a ReLU. The chain is merged into one requantization by the
+  // product of the scales. A later one must rescale by k >= 1:
+  //   * k = 1 is an identity on i8 (q * s / s, a quantize-dequantize pair the
+  //     model has around a reshape): with |q| <= 128, q * s / s is within an
+  //     ulp of q in f32, so it rounds back to q, and the clamp keeps it.
+  //   * k > 1 (a quantize - ReLU - dequantize - quantize chain whose two
+  //     quantizations have different scales): the first clamp cannot bind
+  //     before the last one does (a saturated q * k saturates again), so the
+  //     merged requantization differs only in rounding once instead of twice.
+  // A ReLU anywhere in the chain carries over, the scales being positive.
   Value q = body->getTerminator()->getOperand(0);
   bool relu = false;
-  for (bool last = true;; last = false) {
+  double total = 1.0;
+  while (true) {
+    bool stepRelu = false;
     std::optional<std::pair<Value, double>> tail =
-        matchRequantTailOf(q, last ? &relu : nullptr);
+        matchRequantTailOf(q, &stepRelu);
     if (!tail || tail->second != 0.0) return std::nullopt;
+    relu |= stepRelu;
     Value v = tail->first;
     double scale = 1.0;
     while (std::optional<std::pair<Value, double>> step = matchScale(v)) {
@@ -290,10 +299,10 @@ std::optional<RequantMatch> matchRequant(Operation *op) {
     }
     auto sitofp = v.getDefiningOp<arith::SIToFPOp>();
     if (!sitofp || scale <= 0.0 || !std::isfinite(scale)) return std::nullopt;
+    total *= scale;
     if (sitofp.getIn() == body->getArgument(0))
-      return RequantMatch{scale, relu};
-    if (!sitofp.getIn().getType().isInteger(8) ||
-        std::abs(scale - 1.0) > 1e-6)
+      return RequantMatch{total, relu};
+    if (!sitofp.getIn().getType().isInteger(8) || scale < 1.0 - 1e-6)
       return std::nullopt;
     q = sitofp.getIn();
   }

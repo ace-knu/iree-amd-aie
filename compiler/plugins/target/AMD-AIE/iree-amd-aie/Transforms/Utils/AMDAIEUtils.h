@@ -112,8 +112,8 @@ struct RequantMatch {
 /// requantization with a zero zero point,
 ///   q = clamp(roundeven(sitofp(in) * scale), -128, 127)
 /// (the scale as any chain of constant multiplies and divides), possibly
-/// followed by requantizations of q with scale 1 (identities), and possibly
-/// ending in a ReLU.
+/// followed by requantizations of q that rescale by k >= 1, any of them ending
+/// in a ReLU. A chain is merged into one requantization (rounded once).
 std::optional<RequantMatch> matchRequant(Operation *op);
 
 /// The scales of an int8 GELU epilogue, see `matchGeluRequant`.
