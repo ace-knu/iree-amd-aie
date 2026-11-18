@@ -22,6 +22,13 @@ def AMDAIEAcquireReleaseToUseLock :
     Pass<"iree-amdaie-acquire-release-to-use-lock", ""> {
   let summary = "Convert acquire/release synchronization stubs to `amdaie.use_lock`";
   let constructor = "mlir::iree_compiler::AMDAIE::createAMDAIEAcquireReleaseToUseLockPass()";
+  let options = [
+    Option<"dynamicBufferSelect", "dynamic-buffer-select", "bool",
+      /*default=*/"false",
+      "Pick the buffer of a multi-buffered objFifo at run time from a counter "
+      "kept on the core, instead of unrolling the loops by the objFifo depths "
+      "so that every access names its buffer statically.">
+  ];
 }
 
 // Copied from AIE dialect.
@@ -726,6 +733,11 @@ def AMDAIEInsertInfiniteLoopAroundCoreBlock :
     execute once.
   }];
   let constructor = "mlir::iree_compiler::AMDAIE::createAMDAIEInsertInfiniteLoopAroundCoreBlockPass()";
+  let options = [
+    Option<"depthLoop", "depth-loop", "bool", /*default=*/"true",
+      "Repeat the core block the lcm of the objFifo depths times inside the "
+      "infinite loop. Needed only when the buffers are picked statically.">
+  ];
 }
 
 def AMDAIEInsertLoopsForVectorization :

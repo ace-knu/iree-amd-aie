@@ -104,6 +104,7 @@ struct AMDAIEOptions {
   bool liftCoreConstants{false};
   bool vectorizeRequantization{false};
   bool vectorizeFloatEpilogues{false};
+  bool dynamicBufferSelect{false};
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -473,6 +474,14 @@ struct AMDAIEOptions {
             "Vectorize f32 multiply/add/subtract epilogues of contractions "
             "(e.g. an attention scale; with a final truncf to bf16) instead of "
             "leaving them a scalar loop with a soft-float call per op."));
+
+    binder.opt<bool>(
+        "iree-amdaie-dynamic-buffer-select", dynamicBufferSelect,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Pick the ping/pong buffer of a core's double-buffered objFifos at "
+            "run time from a counter, instead of unrolling the core loops by "
+            "the objFifo depths. Keeps one copy of the core code."));
 
     binder.opt<bool>(
         "iree-amdaie-lift-core-constants", liftCoreConstants,

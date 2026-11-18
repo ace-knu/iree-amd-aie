@@ -108,15 +108,24 @@ static void addAMDAIEBufferizePasses(OpPassManager &pm,
 }
 
 void addAMDAIEToAIEPasses(OpPassManager &passManager,
-                          bool insertLoopAroundCoreBlock, bool reprogramDmas) {
+                          bool insertLoopAroundCoreBlock, bool reprogramDmas,
+                          bool dynamicBufferSelect) {
   // The infinite loop insertion transformation needs to be called before the
   // `AcquireReleaseToUseLock` pass as the latter will perform loop unrolling
   // based on the objFifo depths.
   // TODO(jornt): Make them independent.
-  if (insertLoopAroundCoreBlock)
-    passManager.addPass(createAMDAIEInsertInfiniteLoopAroundCoreBlockPass());
+  if (insertLoopAroundCoreBlock) {
+    AMDAIEInsertInfiniteLoopAroundCoreBlockOptions options;
+    options.depthLoop = !dynamicBufferSelect;
+    passManager.addPass(
+        createAMDAIEInsertInfiniteLoopAroundCoreBlockPass(options));
+  }
   passManager.addPass(createCanonicalizerPass());
-  passManager.addPass(createAMDAIEAcquireReleaseToUseLockPass());
+  {
+    AMDAIEAcquireReleaseToUseLockOptions options;
+    options.dynamicBufferSelect = dynamicBufferSelect;
+    passManager.addPass(createAMDAIEAcquireReleaseToUseLockPass(options));
+  }
   passManager.addPass(createAMDAIECanonicalizeNpuDmaCpyNdPass());
   passManager.addPass(createCanonicalizerPass());
   passManager.addPass(createAMDAIESinkIntoCorePass());
@@ -910,7 +919,8 @@ void buildAMDAIETransformPassPipeline(
     int callReplication, bool insertLoopAroundCoreBlock, bool enableCtrlPkt,
     uint32_t coreStackSize, bool reprogramDmas, PoolCoreSplit poolCoreSplit,
     PoolColumnsPolicy poolColumnsPolicy, bool liftCoreConstants,
-    bool vectorizeRequantization, bool vectorizeFloatEpilogues) {
+    bool vectorizeRequantization, bool vectorizeFloatEpilogues,
+    bool dynamicBufferSelect) {
   OpPassManager &modulePassManager = variantPassManager.nest<ModuleOp>();
   {
     FunctionLikeNest funcPassManager(modulePassManager);
@@ -957,7 +967,7 @@ void buildAMDAIETransformPassPipeline(
         enableCollapsingUnitDims, enableFunctionOutlining, callReplication,
         insertLoopAroundCoreBlock, numCols, enableCtrlPkt, coreStackSize,
         reprogramDmas, liftCoreConstants, vectorizeRequantization,
-        vectorizeFloatEpilogues);
+        vectorizeFloatEpilogues, dynamicBufferSelect);
   } else if (useLowerToAIEPipeline == LowerToAIEPassPipeline::AIR) {
     addMLIRAIRLoweringPasses(modulePassManager, device, useTilePipeline,
                              matmulElementwiseFusion,
@@ -984,7 +994,8 @@ void addAMDAIEObjectFifoLoweringPasses(
     OutliningStrategy enableFunctionOutlining, int callReplication,
     bool insertLoopAroundCoreBlock, uint32_t numCols, bool enableCtrlPkt,
     uint32_t coreStackSize, bool reprogramDmas, bool liftCoreConstants,
-    bool vectorizeRequantization, bool vectorizeFloatEpilogues) {
+    bool vectorizeRequantization, bool vectorizeFloatEpilogues,
+    bool dynamicBufferSelect) {
   passManager.addPass(createEraseHALDescriptorTypeFromMemRefPass());
   passManager.addPass(memref::createFoldMemRefAliasOpsPass());
 
@@ -1162,7 +1173,8 @@ void addAMDAIEObjectFifoLoweringPasses(
   passManager.addPass(createAMDAIEInsertDmaOutOfOrderBlockPass());
   passManager.addPass(createAMDAIEControlCodeToTransactionPass());
 
-  addAMDAIEToAIEPasses(passManager, insertLoopAroundCoreBlock, reprogramDmas);
+  addAMDAIEToAIEPasses(passManager, insertLoopAroundCoreBlock, reprogramDmas,
+                       dynamicBufferSelect);
 
   // Now lower using the AIE passes from MLIR-AIE.
   addMLIRAIELoweringPasses(passManager, useTilePipeline, liftCoreConstants,

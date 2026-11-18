@@ -257,7 +257,8 @@ class AIETargetBackend final : public IREE::HAL::TargetBackend {
         options.insertLoopAroundCoreBlock, options.enableCtrlPkt,
         options.coreStackSize, options.reprogramDmas, options.poolCoreSplit,
         options.poolColumnsPolicy, options.liftCoreConstants,
-        options.vectorizeRequantization, options.vectorizeFloatEpilogues);
+        options.vectorizeRequantization, options.vectorizeFloatEpilogues,
+        options.dynamicBufferSelect);
   }
 
   void buildLinkingPassPipeline(OpPassManager &passManager) override {

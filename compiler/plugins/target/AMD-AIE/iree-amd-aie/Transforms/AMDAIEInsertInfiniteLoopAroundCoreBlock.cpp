@@ -101,6 +101,10 @@ class AMDAIEInsertInfiniteLoopAroundCoreBlockPass
     : public impl::AMDAIEInsertInfiniteLoopAroundCoreBlockBase<
           AMDAIEInsertInfiniteLoopAroundCoreBlockPass> {
  public:
+  AMDAIEInsertInfiniteLoopAroundCoreBlockPass() = default;
+  AMDAIEInsertInfiniteLoopAroundCoreBlockPass(
+      const AMDAIEInsertInfiniteLoopAroundCoreBlockOptions &options)
+      : AMDAIEInsertInfiniteLoopAroundCoreBlockBase(options) {}
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<arith::ArithDialect, AMDAIEDialect, scf::SCFDialect>();
   }
@@ -113,7 +117,7 @@ void AMDAIEInsertInfiniteLoopAroundCoreBlockPass::runOnOperation() {
   SmallVector<AMDAIE::CoreOp> coreOps;
   parentOp->walk([&](AMDAIE::CoreOp coreOp) { coreOps.push_back(coreOp); });
   for (AMDAIE::CoreOp coreOp : coreOps) {
-    if (failed(addDepthLoopAroundCoreCodeBlock(rewriter, coreOp)))
+    if (depthLoop && failed(addDepthLoopAroundCoreCodeBlock(rewriter, coreOp)))
       return signalPassFailure();
     if (failed(addInfiniteWhileLoopAroundCoreBlock(rewriter, coreOp)))
       return signalPassFailure();
@@ -122,8 +126,10 @@ void AMDAIEInsertInfiniteLoopAroundCoreBlockPass::runOnOperation() {
 
 }  // namespace
 
-std::unique_ptr<Pass> createAMDAIEInsertInfiniteLoopAroundCoreBlockPass() {
-  return std::make_unique<AMDAIEInsertInfiniteLoopAroundCoreBlockPass>();
+std::unique_ptr<Pass> createAMDAIEInsertInfiniteLoopAroundCoreBlockPass(
+    AMDAIEInsertInfiniteLoopAroundCoreBlockOptions options) {
+  return std::make_unique<AMDAIEInsertInfiniteLoopAroundCoreBlockPass>(
+      options);
 }
 
 }  // namespace mlir::iree_compiler::AMDAIE

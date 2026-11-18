@@ -10,6 +10,8 @@
 #include "iree-amd-aie/Transforms/Passes.h"
 #include "iree-amd-aie/Transforms/Utils/AMDAIEOpUtils.h"
 #include "llvm/ADT/DenseSet.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/Transforms/Transforms.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
 
@@ -78,11 +80,58 @@ FailureOr<AMDAIE::LockOp> getLockToBeUsed(
   return lockOp;
 }
 
-LogicalResult acquireToUseLock(RewriterBase &rewriter, AMDAIE::CoreOp coreOp) {
+/// Return the buffer of `buffers` that the next acquire of a dynamically
+/// selected objFifo gets, and advance the objFifo's counter. The counter is a
+/// one-element buffer on the core's tile, created on first use and zeroed at
+/// the start of the core block (outside any infinite loop around it); it
+/// counts acquires modulo the number of buffers, exactly like the static
+/// index does, but at run time.
+static Value selectBufferDynamically(
+    RewriterBase &rewriter, Location loc, AMDAIE::CoreOp coreOp,
+    SmallVector<AMDAIE::BufferOp> &buffers, Value &counter) {
+  Type i32 = rewriter.getI32Type();
+  if (!counter) {
+    OpBuilder::InsertionGuard g(rewriter);
+    AMDAIE::TileOp tileOp = coreOp.getTileOp();
+    rewriter.setInsertionPointAfter(tileOp);
+    auto bufType = cast<MemRefType>(buffers[0].getType());
+    counter = rewriter.create<AMDAIE::BufferOp>(
+        loc, MemRefType::get({1}, i32, AffineMap(), bufType.getMemorySpace()),
+        tileOp, nullptr, nullptr, nullptr);
+    rewriter.setInsertionPointToStart(coreOp.getBody());
+    Value zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+    Value zero = rewriter.create<arith::ConstantIntOp>(loc, i32, 0);
+    rewriter.create<memref::StoreOp>(loc, zero, counter, zeroIdx);
+  }
+  Value zeroIdx = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+  Value index = rewriter.create<memref::LoadOp>(loc, counter, zeroIdx);
+  Value selected = buffers[0].getResult();
+  for (size_t i = 1; i < buffers.size(); ++i) {
+    Value isI = rewriter.create<arith::CmpIOp>(
+        loc, arith::CmpIPredicate::eq, index,
+        rewriter.create<arith::ConstantIntOp>(loc, i32, i));
+    selected = rewriter.create<arith::SelectOp>(loc, isI,
+                                                buffers[i].getResult(), selected);
+  }
+  Value next = rewriter.create<arith::AddIOp>(
+      loc, index, rewriter.create<arith::ConstantIntOp>(loc, i32, 1));
+  Value wrap = rewriter.create<arith::CmpIOp>(
+      loc, arith::CmpIPredicate::eq, next,
+      rewriter.create<arith::ConstantIntOp>(loc, i32, buffers.size()));
+  next = rewriter.create<arith::SelectOp>(
+      loc, wrap, rewriter.create<arith::ConstantIntOp>(loc, i32, 0), next);
+  rewriter.create<memref::StoreOp>(loc, next, counter, zeroIdx);
+  return selected;
+}
+
+LogicalResult acquireToUseLock(RewriterBase &rewriter, AMDAIE::CoreOp coreOp,
+                               bool dynamicBufferSelect) {
   OpBuilder::InsertionGuard g(rewriter);
   AMDAIE::TileOp tileOp = coreOp.getTileOp();
   DenseMap<AMDAIE::LogicalObjectFifoFromBuffersOp, size_t>
       logicalObjFifoToIndex;
+  DenseMap<AMDAIE::LogicalObjectFifoFromBuffersOp, Value>
+      logicalObjFifoToCounter;
   SmallVector<Operation *> toBeErased;
   WalkResult res = coreOp.walk([&](AMDAIE::LogicalObjectFifoAcquire acqOp) {
     LLVM_DEBUG(llvm::dbgs()
@@ -114,6 +163,14 @@ LogicalResult acquireToUseLock(RewriterBase &rewriter, AMDAIE::CoreOp coreOp) {
     if (!logicalObjFifoToIndex.contains(logicalObjFifo))
       logicalObjFifoToIndex[logicalObjFifo] = 0;
     size_t bufferIndex = logicalObjFifoToIndex[logicalObjFifo] % buffers.size();
+    Value selected;
+    if (dynamicBufferSelect && buffers.size() > 1) {
+      selected = selectBufferDynamically(
+          rewriter, acqOp.getLoc(), coreOp, buffers,
+          logicalObjFifoToCounter[logicalObjFifo]);
+    } else {
+      selected = buffers[bufferIndex].getResult();
+    }
     for (Operation *userOp : acqOp->getUsers()) {
       auto accessOp = dyn_cast<AMDAIE::LogicalObjectFifoAccessOp>(userOp);
       if (!accessOp) {
@@ -121,8 +178,7 @@ LogicalResult acquireToUseLock(RewriterBase &rewriter, AMDAIE::CoreOp coreOp) {
                                "`amdaie.logicalobjectfifo.access` users";
         return WalkResult::interrupt();
       }
-      AMDAIE::BufferOp bufferOp = buffers[bufferIndex];
-      accessOp.getResult().replaceAllUsesWith(bufferOp.getResult());
+      accessOp.getResult().replaceAllUsesWith(selected);
       toBeErased.push_back(accessOp);
     }
     logicalObjFifoToIndex[logicalObjFifo] += acqSize;
@@ -176,8 +232,14 @@ namespace {
 struct AMDAIEAcquireReleaseToUseLockPass
     : public impl::AMDAIEAcquireReleaseToUseLockBase<
           AMDAIEAcquireReleaseToUseLockPass> {
+  AMDAIEAcquireReleaseToUseLockPass() = default;
+  AMDAIEAcquireReleaseToUseLockPass(
+      const AMDAIEAcquireReleaseToUseLockOptions &options)
+      : AMDAIEAcquireReleaseToUseLockBase(options) {}
+
   void getDependentDialects(DialectRegistry &registry) const override {
-    registry.insert<AMDAIEDialect>();
+    registry.insert<AMDAIEDialect, arith::ArithDialect,
+                    memref::MemRefDialect>();
   }
 
   void runOnOperation() override {
@@ -188,11 +250,12 @@ struct AMDAIEAcquireReleaseToUseLockPass
       // Loops need to be unrolled based on on the depths of the logical
       // objectFifos so `amdaie.use_lock` ops can be inserted correctly for
       // double buffering purposes, without need for a dependency on the loop
-      // induction variable.
-      if (failed(coreLoopUnroll(rewriter, coreOp))) {
+      // induction variable. With dynamic buffer selection a run-time counter
+      // takes the place of the unrolling and the core code stays one copy.
+      if (!dynamicBufferSelect && failed(coreLoopUnroll(rewriter, coreOp))) {
         return WalkResult::interrupt();
       }
-      if (failed(acquireToUseLock(rewriter, coreOp))) {
+      if (failed(acquireToUseLock(rewriter, coreOp, dynamicBufferSelect))) {
         return WalkResult::interrupt();
       }
       if (failed(releaseToUseLock(rewriter, coreOp))) {
@@ -206,8 +269,9 @@ struct AMDAIEAcquireReleaseToUseLockPass
 
 }  // namespace
 
-std::unique_ptr<Pass> createAMDAIEAcquireReleaseToUseLockPass() {
-  return std::make_unique<AMDAIEAcquireReleaseToUseLockPass>();
+std::unique_ptr<Pass> createAMDAIEAcquireReleaseToUseLockPass(
+    AMDAIEAcquireReleaseToUseLockOptions options) {
+  return std::make_unique<AMDAIEAcquireReleaseToUseLockPass>(options);
 }
 
 }  // namespace mlir::iree_compiler::AMDAIE

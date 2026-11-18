@@ -21,7 +21,8 @@ void addAMDAIEObjectFifoLoweringPasses(
     OutliningStrategy enableFunctionOutlining, int outliningLoopInCallCount,
     bool insertLoopAroundCoreBlock, uint32_t numCols, bool emitCtrlPkt,
     uint32_t coreStackSize, bool reprogramDmas, bool liftCoreConstants = false,
-    bool vectorizeRequantization = false, bool vectorizeFloatEpilogues = false);
+    bool vectorizeRequantization = false, bool vectorizeFloatEpilogues = false,
+    bool dynamicBufferSelect = false);
 
 /// Add passes to lower from MLIR-AIR through AIE. This is
 /// currently the default passes used for lowering after IREEs tiling.
@@ -52,7 +53,7 @@ void buildAMDAIETransformPassPipeline(
     bool emitCtrlPkt, uint32_t coreStackSize, bool reprogramDmas,
     PoolCoreSplit poolCoreSplit, PoolColumnsPolicy poolColumnsPolicy,
     bool liftCoreConstants = false, bool vectorizeRequantization = false,
-    bool vectorizeFloatEpilogues = false);
+    bool vectorizeFloatEpilogues = false, bool dynamicBufferSelect = false);
 
 /// Populates passes needed to lower the IR via a Pack-Peel based approach.
 void addPackPeelBasedPassPipeline(OpPassManager &passManager,
@@ -93,7 +94,8 @@ std::unique_ptr<Pass> createAMDAIEAccessToAcquireReleasePass();
 
 /// Create a pass to convert logical objectFifo acquire/release ops to
 /// `amdaie.use_lock`
-std::unique_ptr<Pass> createAMDAIEAcquireReleaseToUseLockPass();
+std::unique_ptr<Pass> createAMDAIEAcquireReleaseToUseLockPass(
+    AMDAIEAcquireReleaseToUseLockOptions options = {});
 
 /// Create a pass to assign channels to connections.
 std::unique_ptr<Pass> createAMDAIEAssignChannelsPass();
@@ -244,7 +246,8 @@ std::unique_ptr<Pass> createAMDAIEConvertDeviceToControlPacketsPass(
     AMDAIEConvertDeviceToControlPacketsOptions options = {});
 
 /// Pass to insert an infinite loop around each `amdaie.core`'s block.
-std::unique_ptr<Pass> createAMDAIEInsertInfiniteLoopAroundCoreBlockPass();
+std::unique_ptr<Pass> createAMDAIEInsertInfiniteLoopAroundCoreBlockPass(
+    AMDAIEInsertInfiniteLoopAroundCoreBlockOptions options = {});
 
 /// Pass to create a single AIE workgroup.
 std::unique_ptr<Pass> createAMDAIECreateAIEWorkgroupPass(
