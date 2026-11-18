@@ -25,11 +25,14 @@
 //     once;
 //   - the activation is produced by a linalg op, possibly behind reshapes that
 //     keep K a dimension of its own: the pad goes right after that op and
-//     joins its dispatch. Otherwise (a function argument, an im2col
-//     flattened into K, ...) the pad would be a dispatch of its own, and
-//     folding would not save one. That op must not itself end up in a
-//     dispatch on the contraction's device (e.g. FC1's epilogue feeding FC2):
-//     the NPU codegen does not handle a pad in its dispatch;
+//     joins its dispatch; or its K is several dims merged by a collapse_shape
+//     (an im2col convolution): the pad is a host dispatch of its own, in place
+//     of the epilogue dispatch the bias kept on the host (`padPlacement`).
+//     Otherwise (a function argument, ...) the pad would be a dispatch of its
+//     own that saves none, and the bias is not folded. The producer must not
+//     itself end up in a dispatch on the contraction's device (e.g. FC1's
+//     epilogue feeding FC2): the NPU codegen does not handle a pad in its
+//     dispatch;
 //   - the epilogue is a single all-parallel linalg.generic that reads the
 //     accumulator chain and a constant bias indexed by loops of the weight,
 //     and whose body adds the bias to the accumulator value; it may read
@@ -44,6 +47,9 @@
 //     remaining quantization. This is the only numerical change: one rounding
 //     and clamp step less. The bias becomes round(bias / s_acc) in acc units,
 //     split over B int8 rows (|row| <= 127), B = ceil(max|bias| / 127);
+//   - integer with the bias added to the accumulator directly (an i32 constant
+//     in acc units, as a QDQ convolution has it): split over B int8 rows
+//     as above, exactly;
 //   - float (f32 x f32 -> f32, or bf16/f16 operands with an f32 accumulator):
 //     the bias is added to the accumulator directly; B = 1 and the weight row
 //     is the bias itself, rounded to the weight element type (to nearest even).
@@ -244,7 +250,15 @@ struct Candidate {
   // accumulator chain, the bias argument and the add.
   linalg::GenericOp epilogue;
   unsigned chainInputIdx, biasInputIdx;
-  arith::AddFOp biasAdd;
+  // The bias add: an arith.addf, or (integer, `directBias`) an arith.addi.
+  Operation *biasAdd = nullptr;
+  // Integer: the bias is an i32 constant added to the accumulator itself (no
+  // requantization in between), so it is already in acc units and folds
+  // exactly.
+  bool directBias = false;
+  // The activation's ones pad is a host dispatch of its own (see
+  // `padPlacement`).
+  bool standalonePad = false;
   // For each bias dim, the contraction loop it varies with.
   SmallVector<unsigned> biasLoops;
   bool isInteger;
@@ -265,8 +279,10 @@ static bool matchBiasAdd(linalg::GenericOp epilogue, unsigned chainIdx,
                          Value chainValue, Candidate &c) {
   Block *body = epilogue.getBody();
   Value chainArg = body->getArgument(chainIdx);
-  auto add = dyn_cast_or_null<arith::AddFOp>(singleUser(chainValue));
-  if (!add) return false;
+  Operation *add = singleUser(chainValue);
+  if (!add || !(c.directBias ? isa<arith::AddIOp>(add)
+                             : isa<arith::AddFOp>(add)))
+    return false;
   auto biasArg = dyn_cast<BlockArgument>(otherOperand(add, chainValue));
   if (!biasArg || biasArg.getOwner() != body ||
       biasArg.getArgNumber() >= epilogue.getNumDpsInputs() ||
@@ -359,7 +375,17 @@ static bool matchCandidate(linalg::LinalgOp contraction, Candidate &c) {
   Value acc = contraction->getResult(0);
   Value chain = acc;
   Operation *user = singleUser(acc);
-  if (c.isInteger) {
+  auto userGeneric = dyn_cast_or_null<linalg::GenericOp>(user);
+  if (c.isInteger && userGeneric && userGeneric.getNumDpsInputs() > 1) {
+    // acc -> epilogue adding an i32 bias to it directly.
+    c.directBias = true;
+    c.epilogue = userGeneric;
+    c.chainInputIdx = llvm::find_if(userGeneric->getOpOperands(),
+                                    [&](OpOperand &o) {
+                                      return o.get() == acc;
+                                    })->getOperandNumber();
+    chain = userGeneric.getBody()->getArgument(c.chainInputIdx);
+  } else if (c.isInteger) {
     // acc -> requantize (one i8 generic): acc * s_acc -> quantize(s, zp).
     auto requant = dyn_cast_or_null<linalg::GenericOp>(user);
     if (!requant || !isAllParallelGeneric(requant) ||
@@ -424,9 +450,17 @@ static bool matchCandidate(linalg::LinalgOp contraction, Candidate &c) {
   if (!matchBiasAdd(epilogue, c.chainInputIdx, chain, c)) return false;
   Value bias = epilogue.getDpsInputOperand(c.biasInputIdx)->get();
   auto biasType = dyn_cast<RankedTensorType>(bias.getType());
-  if (!biasType || !biasType.getElementType().isF32()) return false;
-  std::optional<SmallVector<float>> biasValues = readConstant<float>(bias);
-  if (!biasValues) return false;
+  if (!biasType ||
+      !(c.directBias ? biasType.getElementType().isInteger(32)
+                     : biasType.getElementType().isF32()))
+    return false;
+  std::optional<SmallVector<float>> biasValues;
+  std::optional<SmallVector<int32_t>> biasInt32;
+  if (c.directBias)
+    biasInt32 = readConstant<int32_t>(bias);
+  else
+    biasValues = readConstant<float>(bias);
+  if (!biasValues && !biasInt32) return false;
 
   // Bias dim -> epilogue loop -> chain (= contraction result) dim ->
   // contraction loop, which must index the weight.
@@ -455,11 +489,14 @@ static bool matchCandidate(linalg::LinalgOp contraction, Candidate &c) {
   // Bias in the accumulator's units and the rows it needs.
   if (c.isInteger) {
     int64_t maxAbs = 0;
-    for (float b : *biasValues) {
-      int64_t q = static_cast<int64_t>(std::nearbyint(b / c.accScale));
-      c.biasInt.push_back(q);
-      maxAbs = std::max<int64_t>(maxAbs, std::abs(q));
+    if (c.directBias) {
+      for (int32_t b : *biasInt32) c.biasInt.push_back(b);
+    } else {
+      for (float b : *biasValues)
+        c.biasInt.push_back(
+            static_cast<int64_t>(std::nearbyint(b / c.accScale)));
     }
+    for (int64_t q : c.biasInt) maxAbs = std::max<int64_t>(maxAbs, std::abs(q));
     c.rows = (maxAbs + 126) / 127;
     if (c.rows == 0 || c.rows > weightType.getDimSize(c.weightKDim))
       return false;
@@ -600,14 +637,14 @@ static LogicalResult rewrite(RewriterBase &rewriter, Candidate &c,
     bodyMapping.map(oldBody->getArgument(i), newBody->getArgument(n + 1));
   bodyMapping.map(oldInit, newBody->getArgument(keptInputs.size() + 1));
   Value replacement = newBody->getArgument(0);
-  if (c.isInteger) {
+  if (c.requant) {
     IRMapping scaleMapping;
     scaleMapping.map(c.requant.getBody()->getArgument(0),
                      newBody->getArgument(0));
     for (Operation *op : c.accScaleOps) rewriter.clone(*op, scaleMapping);
     replacement = scaleMapping.lookup(c.accScaled);
   }
-  bodyMapping.map(c.biasAdd.getResult(), replacement);
+  bodyMapping.map(c.biasAdd->getResult(0), replacement);
   // Ops on the old chain (the dequantization) and the add are not cloned.
   llvm::SetVector<Operation *> dropped;
   SmallVector<Value> worklist = {oldBody->getArgument(c.chainInputIdx),
@@ -615,7 +652,7 @@ static LogicalResult rewrite(RewriterBase &rewriter, Candidate &c,
   while (!worklist.empty()) {
     Value v = worklist.pop_back_val();
     for (Operation *user : v.getUsers())
-      if (dropped.insert(user) && user != c.biasAdd.getOperation())
+      if (dropped.insert(user) && user != c.biasAdd)
         llvm::append_range(worklist, user->getResults());
   }
   for (Operation &op : *oldBody)
@@ -682,19 +719,37 @@ static Placement placementOf(Operation *op, Attribute device, int depth = 0) {
   return result;
 }
 
-/// True if padding `value` along `dim` (looking through reshapes as
-/// padWithOnes does) puts the pad right after a linalg op, whose dispatch the
-/// pad can join. Otherwise the pad would be a dispatch of its own and folding
-/// the bias would not save one. The producer must not be in a dispatch on
-/// `device` itself (e.g. FC1's epilogue feeding FC2): the pad would then be
-/// part of an NPU dispatch, which the NPU codegen does not handle.
-static bool canPadAfterProducer(Value value, int64_t dim, Attribute device) {
+/// Where the ones pad of `value` along `dim` goes, if anywhere:
+/// - `Producer`: padding it (looking through reshapes as padWithOnes does)
+///   puts the pad right after a linalg op, whose dispatch the pad joins. The
+///   producer must not be in a dispatch on `device` itself (e.g. FC1's
+///   epilogue feeding FC2): the pad would then be part of an NPU dispatch,
+///   which the NPU codegen does not handle.
+/// - `Standalone`: `dim` is several dims merged by a collapse_shape (the K of
+///   an im2col convolution, kh * kw * C): there is no dim of the producer to
+///   grow, and growing it inside the producer's dispatch makes the host
+///   recompute every element's position with a div/mod (VGG16's im2col
+///   dispatches 13 -> 37 ms, `feature/k1-fold` 3bad9591). The pad is a host
+///   dispatch of its own; it takes the place of the epilogue dispatch the
+///   bias kept on the host, so the dispatch count stays.
+/// Otherwise (a function argument, ...) the pad would be a dispatch of its own
+/// that saves none, and the bias is not folded.
+enum class PadPlacement { Producer, Standalone };
+static std::optional<PadPlacement> padPlacement(Value value, int64_t dim,
+                                                Attribute device) {
   while (auto reshape = getReshapeKeepingDim(value, dim)) {
     value = reshape->first->getOperand(0);
     dim = reshape->second;
   }
+  if (auto collapse = value.getDefiningOp<tensor::CollapseShapeOp>()) {
+    if (collapse.getReassociationIndices()[dim].size() > 1 &&
+        cast<RankedTensorType>(value.getType()).hasStaticShape())
+      return PadPlacement::Standalone;
+  }
   auto producer = value.getDefiningOp<linalg::LinalgOp>();
-  return producer && placementOf(producer, device) != Placement::Device;
+  if (producer && placementOf(producer, device) != Placement::Device)
+    return PadPlacement::Producer;
+  return std::nullopt;
 }
 
 /// Pads `value` with `rows` ones at the end of dim `dim`. A static reshape
@@ -702,9 +757,10 @@ static bool canPadAfterProducer(Value value, int64_t dim, Attribute device) {
 /// other dim) is looked through: the pad goes on the reshape's source and the
 /// reshape is redone on the padded value. The pad then directly follows the op
 /// producing the data, whose dispatch it can join (the pad is marked fusable
-/// on the contraction's device only, as it exists for that device).
+/// on the contraction's device only, as it exists for that device). A
+/// `standalone` pad is not marked: it forms a host dispatch of its own.
 static Value padWithOnes(RewriterBase &rewriter, Value value, int64_t dim,
-                         int64_t rows, Attribute device) {
+                         int64_t rows, Attribute device, bool standalone) {
   auto type = cast<RankedTensorType>(value.getType());
   SmallVector<int64_t> shape(type.getShape());
   shape[dim] += rows;
@@ -712,7 +768,7 @@ static Value padWithOnes(RewriterBase &rewriter, Value value, int64_t dim,
   if (auto reshape = getReshapeKeepingDim(value, dim)) {
     Operation *reshapeOp = reshape->first;
     Value source = padWithOnes(rewriter, reshapeOp->getOperand(0),
-                               reshape->second, rows, device);
+                               reshape->second, rows, device, standalone);
     rewriter.setInsertionPointAfterValue(source);
     if (auto expand = dyn_cast<tensor::ExpandShapeOp>(reshapeOp))
       return tensor::ExpandShapeOp::create(rewriter, expand.getLoc(),
@@ -733,8 +789,10 @@ static Value padWithOnes(RewriterBase &rewriter, Value value, int64_t dim,
           : TypedAttr(rewriter.getFloatAttr(elementType, 1.0)));
   auto pad = tensor::createPadHighOp(paddedType, value, one, /*nofold=*/false,
                                      loc, rewriter);
-  pad->setAttr("dispatch_creation.fusable_devices",
-               rewriter.getArrayAttr({device}));
+  if (!standalone) {
+    pad->setAttr("dispatch_creation.fusable_devices",
+                 rewriter.getArrayAttr({device}));
+  }
   return pad;
 }
 
@@ -757,9 +815,12 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
   });
 
   llvm::erase_if(candidates, [](Candidate &c) {
-    return !canPadAfterProducer(
+    std::optional<PadPlacement> placement = padPlacement(
         c.contraction.getDpsInputOperand(c.activationIdx)->get(),
         c.activationKDim, c.contraction->getAttr(kRootDevice));
+    if (!placement) return true;
+    c.standalonePad = *placement == PadPlacement::Standalone;
+    return false;
   });
 
   // Contractions reading the same activation along the same K dim share one
@@ -812,7 +873,8 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
     Value &padded = paddedActivations[key];
     if (!padded)
       padded = padWithOnes(rewriter, activation, c.activationKDim, rows,
-                           c.contraction->getAttr(kRootDevice));
+                           c.contraction->getAttr(kRootDevice),
+                           c.standalonePad);
     if (failed(rewrite(rewriter, c, rows, padded))) {
       c.contraction->emitError("fold-bias-into-reduction: cannot read weight");
       return signalPassFailure();
