@@ -11,6 +11,7 @@
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/UKernelOps.h"
 #include "iree/compiler/Codegen/Utils/Utils.h"
 #include "llvm/Support/Path.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -401,6 +402,56 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchTruncIDAGForUKernel(
       genericMicroKernelOp.getOperation());
 }
 
+/// The quantized GELU epilogue of a matmul (`matchGeluRequant`) on one packed
+/// core tile, as a call of the `gelu` ukernel with its scales as arguments.
+static FailureOr<IREE::Codegen::UKernelOpInterface> matchGeluDAGForUKernel(
+    RewriterBase &rewriter, Operation *op, const std::string &ukernelName,
+    const std::string &ukernelObjectName) {
+  std::optional<GeluRequant> gelu = matchGeluRequant(op);
+  if (!gelu) return rewriter.notifyMatchFailure(op, "is not a quantized GELU");
+  auto linalgOp = cast<linalg::LinalgOp>(op);
+  Value input = linalgOp.getDpsInputOperand(0)->get();
+  Value output = linalgOp.getDpsInitOperand(0)->get();
+  auto outType = cast<ShapedType>(output.getType());
+  FailureOr<std::tuple<int, int, int, int>> tiling = getTilingInfo(outType);
+  if (failed(tiling)) {
+    return rewriter.notifyMatchFailure(
+        op, "output is not a single packed core tile");
+  }
+  auto [M, N, r, t] = *tiling;
+  if (M * N % 16 != 0)
+    return rewriter.notifyMatchFailure(op, "not a whole number of vectors");
+  Type inElemType = cast<ShapedType>(input.getType()).getElementType();
+  Type outElemType = outType.getElementType();
+  std::string elemTypeAndSize = typeToString(inElemType) + "_" +
+                                typeToString(outElemType) + "_" +
+                                std::to_string(M) + "x" + std::to_string(N);
+  FnNameAndDefAttrs fn = getFnNameAndDefAttrs(
+      rewriter, ukernelName, elemTypeAndSize, ukernelObjectName,
+      {typeToString(inElemType), typeToString(outElemType), std::to_string(M),
+       std::to_string(N)});
+
+  Location loc = linalgOp.getLoc();
+  rewriter.setInsertionPoint(op);
+  // The scales differ per layer: marked for AMDAIELiftCoreConstants, so that
+  // the core code (and the PDI) of the layers' FC1s stays the same.
+  auto f32 = [&](float value) -> Value {
+    auto constantOp =
+        rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(value));
+    constantOp->setAttr("amdaie.lift", rewriter.getUnitAttr());
+    return constantOp;
+  };
+  auto genericMicroKernelOp = rewriter.create<IREE::Codegen::UKernelGenericOp>(
+      loc, outType, fn.name,
+      ValueRange{input, f32(gelu->inScale), f32(1.0f / gelu->outScale),
+                 f32(gelu->zeroPoint)},
+      output, ValueRange{},
+      /*fn_def_attrs=*/rewriter.getDictionaryAttr(fn.defAttrs),
+      /*strided_outer_dims=*/0);
+  return cast<IREE::Codegen::UKernelOpInterface>(
+      genericMicroKernelOp.getOperation());
+}
+
 static FailureOr<IREE::Codegen::UKernelOpInterface> matchSoftmaxDAGForUKernel(
     RewriterBase &rewriter, Operation *op, const std::string &ukernelName,
     const std::string &ukernelObjectName) {
@@ -486,6 +537,7 @@ static constexpr char kMatvecUKernelName[] = "matvec";
 static constexpr char kFillUKernelName[] = "zero_fill";
 static constexpr char kTruncIUKernelName[] = "trunci";
 static constexpr char kSoftmaxUKernelName[] = "softmax";
+static constexpr char kGeluUKernelName[] = "gelu";
 
 void AMDAIELowerToUKernelsPass::runOnOperation() {
   MLIRContext *context = &getContext();
@@ -513,6 +565,8 @@ void AMDAIELowerToUKernelsPass::runOnOperation() {
       context, allTargets, matchFillDAGForUKernel, kFillUKernelName);
   patterns.insert<LowerToUKernelPattern<linalg::GenericOp>>(
       context, allTargets, matchTruncIDAGForUKernel, kTruncIUKernelName);
+  patterns.insert<LowerToUKernelPattern<linalg::GenericOp>>(
+      context, allTargets, matchGeluDAGForUKernel, kGeluUKernelName);
   patterns.insert<LowerToUKernelPattern<linalg::SoftmaxOp>>(
       context, allTargets, matchSoftmaxDAGForUKernel, kSoftmaxUKernelName);
   if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {

@@ -98,6 +98,22 @@ bool isGemvElementType(Type lhsElemType, Type rhsElemType);
 /// matmul, so both use this to agree on which epilogues are supported.
 bool isUnaryElementwiseEpilogue(Operation *op, Value result);
 
+/// The scales of an int8 GELU epilogue, see `matchGeluRequant`.
+struct GeluRequant {
+  float inScale;
+  float outScale;
+  float zeroPoint;
+};
+
+/// Matches the elementwise i32 -> i8 `linalg.generic` of a quantized GELU:
+///   x = sitofp(in) * inScale
+///   q = clamp(roundeven(x * 0.5 * (1 + erf(x / sqrt(2))) / outScale) + zp,
+///             -128, 127)
+/// with constant scales and an integer zero point. Such an epilogue goes to
+/// the `gelu` ukernel, which computes the tanh form of GELU with the core's
+/// vector tanh.
+std::optional<GeluRequant> matchGeluRequant(Operation *op);
+
 /// Whether the Flow pad pass may pad a GEMV's N up to a multiple of
 /// `numRows * numCols * kGemvNPerCoreMultiple` so the GEMV pipeline reaches
 /// every core (`gemv_pad_n` in the executable target config; absent means

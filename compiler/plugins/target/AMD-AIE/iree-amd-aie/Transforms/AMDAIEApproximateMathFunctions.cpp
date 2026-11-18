@@ -6,6 +6,8 @@
 
 #include "iree-amd-aie/IR/AMDAIEDialect.h"
 #include "iree-amd-aie/Transforms/Passes.h"
+#include "iree-amd-aie/Transforms/Utils/AMDAIEUtils.h"
+#include "iree/compiler/Codegen/Utils/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Math/Transforms/Passes.h"
@@ -74,7 +76,22 @@ class AMDAIEApproximateMathFunctions
     populateMathF32ExpansionPatterns(patterns, isApproximable);
     populateMathPolynomialApproximationPatterns(patterns, isApproximable);
     patterns.insert<ExpandFmaPattern>(context);
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
+
+    // The erf of a quantized GELU epilogue stays for the `gelu` ukernel, which
+    // replaces the whole epilogue (AMDAIELowerToUKernels).
+    auto targetAttr = IREE::HAL::ExecutableTargetAttr::lookup(getOperation());
+    bool geluUKernel =
+        targetAttr && hasUkernel(targetAttr.getConfiguration(), "gelu");
+    SmallVector<Operation *> ops;
+    getOperation()->walk([&](Operation *op) {
+      if (geluUKernel && isa<math::ErfOp>(op) &&
+          matchGeluRequant(op->getParentOp()))
+        return;
+      ops.push_back(op);
+    });
+    GreedyRewriteConfig config;
+    config.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+    if (failed(applyOpPatternsGreedily(ops, std::move(patterns), config)))
       return signalPassFailure();
   }
 };

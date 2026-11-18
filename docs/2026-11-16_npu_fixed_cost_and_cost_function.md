@@ -163,6 +163,52 @@ bias 행 수: K 접기는 bias 를 acc 단위 i8 행 B = ceil(max|round(bias / s
 이제 같은 모양(연산, 활성값/가중치 타입, K 차원)의 contraction 은 그중 가장 큰 K 로 맞춘다(그 층들은 0 행 32 개 추가).
 NPU 시간 50 ms 는 이제 재적재가 아니라 계산이다: 디스패치당 약 0.5 ms(1 열, bf16 표로 계획). int8 측정표가 다음.
 
+## 7.2 GELU 를 NPU 로 되돌리기: gelu ukernel (11/18)
+
+CPU 기준(같은 numeric 플래그, `--devices local-host`, 11/18): BERT bf16 11.1 ms, BERT int8 9.9 ms, VGG16 bf16 75.2 ms.
+BERT int8 의 CPU 섬은 층당 4 개(softmax, add+LN, GELU, add+LN)이고 섬 하나의 왕복이 약 0.38 ms 다.
+LN 과 softmax 는 CPU 가 낫다고 측정해 둔 것이라 그대로 두고, NPU 에서 느려서 CPU 로 보냈던 GELU 를 되돌린다.
+
+- NPU GELU 가 느렸던 이유: `AMDAIEVectorization` 이 truncf 가 아닌 elementwise 를 벡터화하지 않아(issue #594)
+  erf 다항식이 스칼라 소프트 float(`__mulsf3`, `__divsf3`)로 돈다.
+- peano(aie2p)는 일반 LLVM 벡터 연산을 거의 내리지 못한다(아래 표). 벡터 연산은 intrinsic(aie_api)이어야 한다.
+- `uKernels/npu4/peano/gelu.cc`: i32 누적값 -> x = acc * inScale -> tanh 형 GELU(bf16, fp32 누산기, 하드웨어 `vtanh`)
+  -> int8(round-half-even, 포화). LUT 없음. 16 lanes 당 약 70 bundle.
+- `matchGeluRequant`(AMDAIEUtils): 양자화 GELU epilogue 를 찾고 scale 을 뽑는다. ApproximateMathFunctions 는
+  `ukernels` 에 `gelu` 가 있으면 그 erf 를 펼치지 않고, LowerToUKernels 가 epilogue 전체를 ukernel 호출로 바꾼다.
+  켜기: `--iree-amdaie-enable-ukernels=gelu`(스크립트 `--ukernel gelu --epilogue elementwise`).
+- 층마다 다른 scale(inScale, 0.5/outScale, zp)은 `amdaie.lift` f32 상수로 넘기고, LiftCoreConstants 가 f32 도
+  i64 칸의 하위 word 로 옮긴다(로드 후 trunci + bitcast). 이것 없이는 FC1 12 개가 서로 다른 PDI 가 되어
+  2~12 층 FC1 이 1 열짜리 PDI 11 개로 갈라지고 층마다 재적재 2 번(73.3 ms)이었다.
+
+| BERT int8 S=32 (1 열 + 자동 합치기 + 상수 빼기) | exec | 고유 PDI | NPU / CPU 디스패치 | FC1 | corr |
+|---|---:|---:|---|---:|---|
+| GELU CPU | 48.5 ms | 1 | 96 / 76 | 0.79 ms + CPU GELU | 0.82876 |
+| GELU ukernel, scale 코드 안 | 73.3 ms | 12 | 96 / 64 | (재적재 포함) | 0.82327 |
+| GELU ukernel + scale 빼기 | **40.8 ms** | 1 | 96 / 64 | **0.31 ms** | 0.82327 |
+
+- FC1 이 0.79 -> 0.31 ms 인 것은 열 배치가 아니다(두 빌드 모두 FC1 2 열, 나머지 배치도 같음).
+  GELU CPU 빌드의 FC1 epilogue 는 정수 재양자화인데 스칼라 i64(원소마다 `sext`, `mul i64` = `__muldi3`, `ashr`,
+  clamp)이고, gelu ukernel 은 재양자화까지 벡터로 한다. 차이 0.48 ms / 코어당 12K 원소 = 원소당 약 40 ns.
+- 따라서 int8 의 다른 NPU 디스패치(QKV, QK^T, PV, 출력 투영, FC2)의 재양자화도 전부 스칼라다. 추정 10~17 ms.
+
+peano(aie2p) 의 일반 LLVM 벡터 연산 legalize(16 lanes, clang `ext_vector_type`):
+
+| 연산 | 결과 |
+|---|---|
+| i32 add | 됨 |
+| i32 mul, ashr, min/max, i32 -> i8, i64 mul, i32 -> i64 | 실패 |
+| f32 mul/add, i32 -> f32, f32 -> bf16, bf16 mul, f32 -> i32 | 실패 |
+| `__builtin_aie2p_tanh` (`llvm.aie2p.tanh`) | 됨(`vtanh`) |
+
+epilogue 를 벡터로 만드는 길:
+
+- A. 컴파일러 경로 전체: elementwise 벡터화 -> 하드웨어 폭(16/32)으로 쪼개기 -> aievec elementwise 연산 ->
+  intrinsic. upstream mlir-aie 의 aievec(mul/add/min/max/cmp/sel/ups/srs/bf16 변환)을 aie2p 로 옮기는 일. 나중에.
+- B. 재양자화만: ups(있음) -> 벡터 곱(aievec 에 추가) -> srs(있음, shift + 반올림 + 포화). ukernel 없이
+  모든 int8 재양자화가 벡터가 되고 A 의 첫 단계다. 다음 작업.
+- C. epilogue 종류별 ukernel(재양자화, 재양자화+ReLU, GELU). 가장 빠르지만 새 종류마다 C++ 가 필요하다.
+
 ## 8. 남은 것
 
 - (나중에 고려) bias 를 K 로 접지 않고 scale 처럼 명령열(txn)로 코어 데이터 메모리에 쓰기.

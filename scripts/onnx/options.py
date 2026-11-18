@@ -91,6 +91,10 @@ OPTIONS = {
             "all": [
                 "--iree-amdaie-enable-ukernels=all",
             ],
+            # Only the quantized GELU epilogue (int8 FC1) as a ukernel.
+            "gelu": [
+                "--iree-amdaie-enable-ukernels=gelu",
+            ],
         },
         "vectorize": {
             "off": [

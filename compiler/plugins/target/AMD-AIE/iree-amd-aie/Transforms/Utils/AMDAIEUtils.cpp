@@ -7,16 +7,20 @@
 #include "AMDAIEUtils.h"
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 
 #include "iree-amd-aie/IR/AMDAIEOps.h"
 #include "llvm/ADT/StringExtras.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/Linalg/Utils/Utils.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 
 #define DEBUG_TYPE "iree-amdaie-utils"
 
@@ -145,6 +149,104 @@ bool isUnaryElementwiseEpilogue(Operation *op, Value result) {
          genericOp.getDpsInputs()[0] == result &&
          llvm::all_of(genericOp.getIndexingMapsArray(),
                       [](AffineMap map) { return map.isIdentity(); });
+}
+
+/// `value` = `other` * c or `other` / c with a constant f32 c: `other` and the
+/// factor (c or 1 / c).
+static std::optional<std::pair<Value, double>> matchScale(Value value) {
+  Operation *op = value.getDefiningOp();
+  if (!op || !isa<arith::MulFOp, arith::DivFOp>(op)) return std::nullopt;
+  auto constantOf = [](Value v) -> std::optional<double> {
+    FloatAttr attr;
+    if (!matchPattern(v, m_Constant(&attr))) return std::nullopt;
+    return attr.getValueAsDouble();
+  };
+  Value lhs = op->getOperand(0), rhs = op->getOperand(1);
+  if (std::optional<double> c = constantOf(rhs)) {
+    if (isa<arith::MulFOp>(op)) return std::make_pair(lhs, *c);
+    if (*c == 0.0) return std::nullopt;
+    return std::make_pair(lhs, 1.0 / *c);
+  }
+  if (isa<arith::MulFOp>(op))
+    if (std::optional<double> c = constantOf(lhs))
+      return std::make_pair(rhs, *c);
+  return std::nullopt;
+}
+
+std::optional<GeluRequant> matchGeluRequant(Operation *op) {
+  auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
+  if (!genericOp || !linalg::isElementwise(genericOp) ||
+      genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
+    return std::nullopt;
+  Block *body = genericOp.getBody();
+  if (!body->getArgument(0).getType().isInteger(32) ||
+      !body->getArgument(1).getType().isInteger(8))
+    return std::nullopt;
+  auto constantOf = [](Value v) -> std::optional<double> {
+    FloatAttr attr;
+    if (!matchPattern(v, m_Constant(&attr))) return std::nullopt;
+    return attr.getValueAsDouble();
+  };
+  auto bound = [&](Operation *minMax, double expected) -> Value {
+    if (!minMax) return nullptr;
+    for (int i = 0; i < 2; ++i) {
+      std::optional<double> c = constantOf(minMax->getOperand(i));
+      if (c && *c == expected) return minMax->getOperand(1 - i);
+    }
+    return nullptr;
+  };
+
+  // The requantization tail, from the yield back.
+  auto fptosi = dyn_cast_if_present<arith::FPToSIOp>(
+      body->getTerminator()->getOperand(0).getDefiningOp());
+  if (!fptosi) return std::nullopt;
+  Value v = bound(fptosi.getIn().getDefiningOp<arith::MinimumFOp>(), 127.0);
+  if (!v) return std::nullopt;
+  v = bound(v.getDefiningOp<arith::MaximumFOp>(), -128.0);
+  if (!v) return std::nullopt;
+  double zeroPoint = 0.0;
+  if (auto addOp = v.getDefiningOp<arith::AddFOp>()) {
+    std::optional<double> zp = constantOf(addOp.getRhs());
+    if (!zp) return std::nullopt;
+    zeroPoint = *zp;
+    v = addOp.getLhs();
+  }
+  if (zeroPoint != std::round(zeroPoint)) return std::nullopt;
+  auto roundOp = v.getDefiningOp<math::RoundEvenOp>();
+  if (!roundOp) return std::nullopt;
+  v = roundOp.getOperand();
+
+  // x * (1 + erf(x * k)) * factor, the constant factor in any number of steps.
+  double factor = 1.0;
+  while (std::optional<std::pair<Value, double>> scale = matchScale(v)) {
+    factor *= scale->second;
+    v = scale->first;
+  }
+  auto mulOp = v.getDefiningOp<arith::MulFOp>();
+  if (!mulOp) return std::nullopt;
+  for (int i = 0; i < 2; ++i) {
+    Value x = mulOp->getOperand(i);
+    auto onePlus = mulOp->getOperand(1 - i).getDefiningOp<arith::AddFOp>();
+    if (!onePlus) continue;
+    std::optional<double> one = constantOf(onePlus.getRhs());
+    auto erfOp = onePlus.getLhs().getDefiningOp<math::ErfOp>();
+    if (!one || *one != 1.0 || !erfOp) continue;
+    std::optional<std::pair<Value, double>> erfArg =
+        matchScale(erfOp.getOperand());
+    if (!erfArg || erfArg->first != x ||
+        std::abs(erfArg->second - M_SQRT1_2) > 1e-6)
+      continue;
+    std::optional<std::pair<Value, double>> dequant = matchScale(x);
+    if (!dequant) continue;
+    auto sitofp = dequant->first.getDefiningOp<arith::SIToFPOp>();
+    if (!sitofp || sitofp.getIn() != body->getArgument(0)) continue;
+    // factor = 0.5 / outScale.
+    if (factor <= 0.0) return std::nullopt;
+    return GeluRequant{static_cast<float>(dequant->second),
+                       static_cast<float>(0.5 / factor),
+                       static_cast<float>(zeroPoint)};
+  }
+  return std::nullopt;
 }
 
 int64_t choosePoolColumns(int64_t oh, int64_t numCols) {
