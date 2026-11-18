@@ -176,9 +176,12 @@ static std::optional<std::pair<Value, double>> matchScale(Value value) {
 }
 
 /// The requantization tail ending in `q`,
-///   roundeven(v) [+ zp] -> clamp(-128, 127) -> fptosi (i8)
-/// with an integer constant zp: v and zp.
-static std::optional<std::pair<Value, double>> matchRequantTailOf(Value q) {
+///   roundeven(v) [+ zp] -> clamp(lo, 127) -> fptosi (i8) [-> max(., 0)]
+/// with an integer constant zp: v and zp. `lo` is -128; with `relu`, it may
+/// also be 0, or the i8 result may go through a max with 0 (`arith.maxsi`,
+/// or a select on `q > 0` / `q >= 0`), and `*relu` says whether either did.
+static std::optional<std::pair<Value, double>> matchRequantTailOf(
+    Value q, bool *relu = nullptr) {
   auto constantOf = [](Value v) -> std::optional<double> {
     FloatAttr attr;
     if (!matchPattern(v, m_Constant(&attr))) return std::nullopt;
@@ -192,13 +195,45 @@ static std::optional<std::pair<Value, double>> matchRequantTailOf(Value q) {
     }
     return nullptr;
   };
+  if (relu) *relu = false;
+
+  // An integer ReLU after the conversion.
+  auto isZero = [](Value v) { return matchPattern(v, m_Zero()); };
+  if (relu) {
+    if (auto maxOp = q.getDefiningOp<arith::MaxSIOp>()) {
+      for (int i = 0; i < 2; ++i) {
+        if (isZero(maxOp->getOperand(i))) {
+          q = maxOp->getOperand(1 - i);
+          *relu = true;
+          break;
+        }
+      }
+    } else if (auto selectOp = q.getDefiningOp<arith::SelectOp>()) {
+      auto cmpOp = selectOp.getCondition().getDefiningOp<arith::CmpIOp>();
+      if (cmpOp &&
+          (cmpOp.getPredicate() == arith::CmpIPredicate::sgt ||
+           cmpOp.getPredicate() == arith::CmpIPredicate::sge) &&
+          isZero(cmpOp.getRhs()) &&
+          cmpOp.getLhs() == selectOp.getTrueValue() &&
+          isZero(selectOp.getFalseValue())) {
+        q = selectOp.getTrueValue();
+        *relu = true;
+      }
+    }
+  }
 
   auto fptosi = q.getDefiningOp<arith::FPToSIOp>();
   if (!fptosi || !fptosi.getType().isInteger(8)) return std::nullopt;
   Value v = bound(fptosi.getIn().getDefiningOp<arith::MinimumFOp>(), 127.0);
   if (!v) return std::nullopt;
-  v = bound(v.getDefiningOp<arith::MaximumFOp>(), -128.0);
-  if (!v) return std::nullopt;
+  auto maxOp = v.getDefiningOp<arith::MaximumFOp>();
+  Value below = bound(maxOp, -128.0);
+  if (!below && relu) {
+    below = bound(maxOp, 0.0);
+    if (below) *relu = true;
+  }
+  if (!below) return std::nullopt;
+  v = below;
   double zeroPoint = 0.0;
   if (auto addOp = v.getDefiningOp<arith::AddFOp>()) {
     std::optional<double> zp = constantOf(addOp.getRhs());
@@ -212,32 +247,40 @@ static std::optional<std::pair<Value, double>> matchRequantTailOf(Value q) {
   return std::make_pair(roundOp.getOperand(), zeroPoint);
 }
 
+/// Whether `op` is an elementwise i32 -> i8 generic with one input.
+static bool isI32ToI8Elementwise(Operation *op) {
+  auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
+  if (!genericOp || !linalg::isElementwise(genericOp) ||
+      genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
+    return false;
+  Block *body = genericOp.getBody();
+  return body->getArgument(0).getType().isInteger(32) &&
+         body->getArgument(1).getType().isInteger(8);
+}
+
 /// The requantization tail of an elementwise i32 -> i8 generic's body: see
 /// `matchRequantTailOf`.
 static std::optional<std::pair<Value, double>> matchRequantTail(
     Operation *op) {
-  auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
-  if (!genericOp || !linalg::isElementwise(genericOp) ||
-      genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
-    return std::nullopt;
-  Block *body = genericOp.getBody();
-  if (!body->getArgument(0).getType().isInteger(32) ||
-      !body->getArgument(1).getType().isInteger(8))
-    return std::nullopt;
+  if (!isI32ToI8Elementwise(op)) return std::nullopt;
+  Block *body = cast<linalg::GenericOp>(op).getBody();
   return matchRequantTailOf(body->getTerminator()->getOperand(0));
 }
 
-std::optional<double> matchRequant(Operation *op) {
-  if (!matchRequantTail(op)) return std::nullopt;
+std::optional<RequantMatch> matchRequant(Operation *op) {
+  if (!isI32ToI8Elementwise(op)) return std::nullopt;
   Block *body = cast<linalg::GenericOp>(op).getBody();
   // From the yielded value back: requantizations, of which all but the first
   // (of the i32 input) must be identities on i8 (q * s / s, a quantize-
   // dequantize pair the model has around a reshape): with |q| <= 128, q * s / s
   // is within an ulp of q in f32, so it rounds back to q, and the clamp keeps
   // it.
+  // The last one (the yielded value) may end in a ReLU.
   Value q = body->getTerminator()->getOperand(0);
-  while (true) {
-    std::optional<std::pair<Value, double>> tail = matchRequantTailOf(q);
+  bool relu = false;
+  for (bool last = true;; last = false) {
+    std::optional<std::pair<Value, double>> tail =
+        matchRequantTailOf(q, last ? &relu : nullptr);
     if (!tail || tail->second != 0.0) return std::nullopt;
     Value v = tail->first;
     double scale = 1.0;
@@ -247,7 +290,8 @@ std::optional<double> matchRequant(Operation *op) {
     }
     auto sitofp = v.getDefiningOp<arith::SIToFPOp>();
     if (!sitofp || scale <= 0.0 || !std::isfinite(scale)) return std::nullopt;
-    if (sitofp.getIn() == body->getArgument(0)) return scale;
+    if (sitofp.getIn() == body->getArgument(0))
+      return RequantMatch{scale, relu};
     if (!sitofp.getIn().getType().isInteger(8) ||
         std::abs(scale - 1.0) > 1e-6)
       return std::nullopt;

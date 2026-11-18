@@ -835,6 +835,49 @@ class AddSubElemOpConversion : public mlir::ConvertOpToLLVMPattern<SrcOpTy> {
   }
 };
 
+/// aie2p: signed `vector<16xi8>` max, on the 64-lane vmax with the upper
+/// lanes unused.
+class MaxElemOpConversion
+    : public mlir::ConvertOpToLLVMPattern<aievec::MaxElemOp> {
+ public:
+  MaxElemOpConversion(LLVMTypeConverter &converter, AMDAIE::AMDAIEDevice device)
+      : mlir::ConvertOpToLLVMPattern<aievec::MaxElemOp>(converter),
+        device(device) {}
+
+ private:
+  AMDAIE::AMDAIEDevice device;
+
+  LogicalResult matchAndRewrite(
+      aievec::MaxElemOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type i8 = rewriter.getI8Type();
+    if (!AMDAIE::isAie2P(device) || op.getType() != VectorType::get({16}, i8)) {
+      op.emitWarning() << "aievec.max_elem is only supported on aie2p as "
+                          "vector<16xi8>.\n";
+      return failure();
+    }
+    SmallVector<int32_t> mask(64, -1);
+    for (int32_t i = 0; i < 16; ++i) mask[i] = i;
+    auto widen = [&](Value v) -> Value {
+      return LLVM::ShuffleVectorOp::create(rewriter, loc, v, v, mask);
+    };
+    auto v64i8 = VectorType::get({64}, i8);
+    auto resultType = LLVM::LLVMStructType::getLiteral(
+        rewriter.getContext(),
+        {v64i8, VectorType::get({2}, rewriter.getI32Type())});
+    Value sign = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
+                                          rewriter.getI32IntegerAttr(1));
+    Value maxAndMask = xllvm::AIEVec2PVmaxLt8IntrOp::create(
+        rewriter, loc, resultType, widen(adaptor.getLhs()),
+        widen(adaptor.getRhs()), sign);
+    Value max = LLVM::ExtractValueOp::create(rewriter, loc, maxAndMask, 0);
+    rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(
+        op, max, max, llvm::to_vector(llvm::seq<int32_t>(0, 16)));
+    return success();
+  }
+};
+
 using AddElemOpConversion =
     AddSubElemOpConversion<aievec::AddElemOp,
                            xllvm::AIEVec2PAccFloatAddConfIntrOp>;
@@ -1231,7 +1274,8 @@ struct ConvertAIEVecToLLVMPass
     patterns.add<UPSOpConversion, SRSOpConversion, FoldAIECastOps,
                  ShuffleOpConversion, ExtOpConversion, ShiftOpConversion,
                  MatMulOpConversion, MulElemOpConversion, AddElemOpConversion,
-                 SubElemOpConversion>(converter, maybeDevice.value());
+                 SubElemOpConversion, MaxElemOpConversion>(
+        converter, maybeDevice.value());
 
     LLVMConversionTarget target(getContext());
 

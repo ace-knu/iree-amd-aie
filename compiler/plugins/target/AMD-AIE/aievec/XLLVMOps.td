@@ -143,6 +143,16 @@ def AIEVec2PAccFloatSubConfIntrOp :
                    VectorOfLengthAndType<[64], [F32]>:$rhs,
                    I32:$conf)>;
 
+// ----- MAX -----
+
+// Lane-wise max of two v64int8 (`sign`: 1 signed), with the comparison mask
+// as a second struct member: {<64 x i8>, <2 x i32>}.
+def AIEVec2PVmaxLt8IntrOp :
+    AIEVec2P_IntrOp<"vmax.lt8">,
+    Arguments<(ins VectorOfLengthAndType<[64], [I8]>:$lhs,
+                   VectorOfLengthAndType<[64], [I8]>:$rhs,
+                   I32:$sign)>;
+
 // ----- CONTROL REGISTERS -----
 
 // Writes a core control register (e.g. 0: saturation mode, 1: rounding mode).

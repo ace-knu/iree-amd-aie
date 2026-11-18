@@ -101,12 +101,20 @@ bool isGemvElementType(Type lhsElemType, Type rhsElemType,
 /// matmul, so both use this to agree on which epilogues are supported.
 bool isUnaryElementwiseEpilogue(Operation *op, Value result);
 
+/// A plain int8 requantization, see `matchRequant`.
+struct RequantMatch {
+  double scale;
+  // Followed by a ReLU (a clamp at 0 instead of -128, or a max with 0).
+  bool relu;
+};
+
 /// Matches the elementwise i32 -> i8 `linalg.generic` of a plain int8
 /// requantization with a zero zero point,
 ///   q = clamp(roundeven(sitofp(in) * scale), -128, 127)
 /// (the scale as any chain of constant multiplies and divides), possibly
-/// followed by requantizations of q with scale 1 (identities): the scale.
-std::optional<double> matchRequant(Operation *op);
+/// followed by requantizations of q with scale 1 (identities), and possibly
+/// ending in a ReLU.
+std::optional<RequantMatch> matchRequant(Operation *op);
 
 /// The scales of an int8 GELU epilogue, see `matchGeluRequant`.
 struct GeluRequant {

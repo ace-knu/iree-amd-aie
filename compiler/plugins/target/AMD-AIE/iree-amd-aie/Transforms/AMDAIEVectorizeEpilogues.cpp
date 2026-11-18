@@ -12,10 +12,11 @@
 // ops lowered to aie2p intrinsics:
 //
 // - `requant`: the int8 requantization (`matchRequant`: i32 accumulator ->
-//   * scale -> roundeven -> clamp -> i8) as
+//   * scale -> roundeven -> clamp -> i8 [-> ReLU]) as
 //     acc64 = aievec.mul_elem(in, splat(M))   (i32 x i16, two MACs)
 //     out   = aievec.srs(acc64, n)            (shift, round half to even,
 //                                              saturate to i8)
+//    [out   = aievec.max_elem(out, 0)]
 //   with M / 2^n the closest representation of the scale with a 15-bit M.
 //   That is the exact scale rounded once, like AMDAIEIntegerRequantization's
 //   31-bit form, to about 3e-5 relative (a different int8 only for products
@@ -156,8 +157,8 @@ static FailureOr<VectorLoop> buildVectorLoop(OpBuilder &b,
 }
 
 static LogicalResult vectorizeRequant(linalg::GenericOp genericOp,
-                                      double scale, bool tagLift) {
-  std::optional<std::pair<int64_t, int64_t>> mn = fixedPoint(scale);
+                                      RequantMatch requant, bool tagLift) {
+  std::optional<std::pair<int64_t, int64_t>> mn = fixedPoint(requant.scale);
   if (!mn) return failure();
   OpBuilder b(genericOp);
   Location loc = genericOp.getLoc();
@@ -185,8 +186,13 @@ static LogicalResult vectorizeRequant(linalg::GenericOp genericOp,
       loop->indices);
   Value product = aievec::MulElemOp::create(
       b, loc, VectorType::get({kLanes}, b.getI64Type()), acc, splat);
-  Value result = aievec::SRSOp::create(
-      b, loc, VectorType::get({kLanes}, b.getI8Type()), product, shift);
+  auto v16i8 = VectorType::get({kLanes}, b.getI8Type());
+  Value result = aievec::SRSOp::create(b, loc, v16i8, product, shift);
+  if (requant.relu) {
+    Value zero = arith::ConstantOp::create(
+        b, loc, DenseElementsAttr::get(v16i8, b.getI8IntegerAttr(0)));
+    result = aievec::MaxElemOp::create(b, loc, result, zero);
+  }
   vector::StoreOp::create(b, loc, result, loop->operands[1], loop->indices);
   genericOp.erase();
   return success();
@@ -291,21 +297,21 @@ class AMDAIEVectorizeEpiloguesPass
   }
 
   void runOnOperation() override {
-    SmallVector<std::pair<linalg::GenericOp, double>> requants;
+    SmallVector<std::pair<linalg::GenericOp, RequantMatch>> requants;
     SmallVector<linalg::GenericOp> floatEpilogues;
     getOperation()->walk([&](linalg::GenericOp genericOp) {
       if (!genericOp.hasPureBufferSemantics()) return;
       if (requant) {
-        if (std::optional<double> scale = matchRequant(genericOp)) {
-          requants.emplace_back(genericOp, *scale);
+        if (std::optional<RequantMatch> match = matchRequant(genericOp)) {
+          requants.emplace_back(genericOp, *match);
           return;
         }
       }
       if (floatOps && isFloatEpilogue(genericOp))
         floatEpilogues.push_back(genericOp);
     });
-    for (auto [genericOp, scale] : requants)
-      (void)vectorizeRequant(genericOp, scale, tagLift);
+    for (auto [genericOp, match] : requants)
+      (void)vectorizeRequant(genericOp, match, tagLift);
     for (linalg::GenericOp genericOp : floatEpilogues)
       (void)vectorizeFloatEpilogue(genericOp);
   }

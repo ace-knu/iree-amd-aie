@@ -162,6 +162,19 @@ def AIEVec_AddElemOp:
   let hasVerifier = 0;
 }
 
+def AIEVec_MaxElemOp:
+  AIEVec_Op<"max_elem", [Pure, AllTypesMatch<["lhs", "rhs", "result"]>]>,
+  Arguments<(ins AnyVectorOfNonZeroRank:$lhs, AnyVectorOfNonZeroRank:$rhs)>,
+  Results<(outs AnyVectorOfNonZeroRank:$result)> {
+  let summary = "AIE elementwise signed maximum";
+  let description = [{
+    Lane-wise signed `max(lhs, rhs)`. Supported for aie2p: `vector<16xi8>`
+    (e.g. a ReLU after a requantization).
+  }];
+  let assemblyFormat = [{$lhs `,` $rhs attr-dict `:` type($result)}];
+  let hasVerifier = 0;
+}
+
 def AIEVec_SubElemOp:
   AIEVec_Op<"sub_elem", [Pure, AllTypesMatch<["lhs", "rhs", "result"]>]>,
   Arguments<(ins AnyVectorOfNonZeroRank:$lhs, AnyVectorOfNonZeroRank:$rhs)>,
