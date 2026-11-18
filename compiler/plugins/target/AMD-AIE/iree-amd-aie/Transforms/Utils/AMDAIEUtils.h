@@ -121,6 +121,11 @@ struct GeluRequant {
 /// vector tanh.
 std::optional<GeluRequant> matchGeluRequant(Operation *op);
 
+/// Matches the elementwise f32 -> bf16 `linalg.generic` of a bf16 GELU
+/// epilogue, truncf(x * 0.5 * (1 + erf(x / sqrt(2)))), which goes to the
+/// `gelu` ukernel like `matchGeluRequant`'s.
+bool matchGeluTruncF(Operation *op);
+
 /// Whether the Flow pad pass may pad a GEMV's N up to a multiple of
 /// `numRows * numCols * kGemvNPerCoreMultiple` so the GEMV pipeline reaches
 /// every core (`gemv_pad_n` in the executable target config; absent means

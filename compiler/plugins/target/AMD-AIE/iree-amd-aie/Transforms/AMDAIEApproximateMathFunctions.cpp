@@ -77,7 +77,7 @@ class AMDAIEApproximateMathFunctions
     populateMathPolynomialApproximationPatterns(patterns, isApproximable);
     patterns.insert<ExpandFmaPattern>(context);
 
-    // The erf of a quantized GELU epilogue stays for the `gelu` ukernel, which
+    // The erf of a GELU epilogue (int8 or bf16) stays for the `gelu` ukernel, which
     // replaces the whole epilogue (AMDAIELowerToUKernels).
     auto targetAttr = IREE::HAL::ExecutableTargetAttr::lookup(getOperation());
     bool geluUKernel =
@@ -85,7 +85,8 @@ class AMDAIEApproximateMathFunctions
     SmallVector<Operation *> ops;
     getOperation()->walk([&](Operation *op) {
       if (geluUKernel && isa<math::ErfOp>(op) &&
-          matchGeluRequant(op->getParentOp()))
+          (matchGeluRequant(op->getParentOp()) ||
+           matchGeluTruncF(op->getParentOp())))
         return;
       ops.push_back(op);
     });

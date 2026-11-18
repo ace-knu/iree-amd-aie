@@ -298,6 +298,45 @@ std::optional<GeluRequant> matchGeluRequant(Operation *op) {
   return std::nullopt;
 }
 
+bool matchGeluTruncF(Operation *op) {
+  auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
+  if (!genericOp || !linalg::isElementwise(genericOp) ||
+      genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
+    return false;
+  Block *body = genericOp.getBody();
+  Value x = body->getArgument(0);
+  if (!x.getType().isF32() || !body->getArgument(1).getType().isBF16())
+    return false;
+  auto truncOp = body->getTerminator()->getOperand(0).getDefiningOp<
+      arith::TruncFOp>();
+  if (!truncOp) return false;
+  // x * (1 + erf(x / sqrt(2))) * 0.5, the 0.5 in any number of steps.
+  Value v = truncOp.getIn();
+  double factor = 1.0;
+  while (std::optional<std::pair<Value, double>> scale = matchScale(v)) {
+    factor *= scale->second;
+    v = scale->first;
+  }
+  auto mulOp = v.getDefiningOp<arith::MulFOp>();
+  if (!mulOp || std::abs(factor - 0.5) > 1e-6) return false;
+  for (int i = 0; i < 2; ++i) {
+    if (mulOp->getOperand(i) != x) continue;
+    auto onePlus = mulOp->getOperand(1 - i).getDefiningOp<arith::AddFOp>();
+    if (!onePlus) continue;
+    FloatAttr one;
+    auto erfOp = onePlus.getLhs().getDefiningOp<math::ErfOp>();
+    if (!matchPattern(onePlus.getRhs(), m_Constant(&one)) ||
+        one.getValueAsDouble() != 1.0 || !erfOp)
+      continue;
+    std::optional<std::pair<Value, double>> erfArg =
+        matchScale(erfOp.getOperand());
+    if (erfArg && erfArg->first == x &&
+        std::abs(erfArg->second - M_SQRT1_2) <= 1e-6)
+      return true;
+  }
+  return false;
+}
+
 int64_t choosePoolColumns(int64_t oh, int64_t numCols) {
   if (oh <= 0 || numCols <= 0) return 1;
   int64_t odd = oh;

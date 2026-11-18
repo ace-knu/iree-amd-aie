@@ -402,13 +402,15 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchTruncIDAGForUKernel(
       genericMicroKernelOp.getOperation());
 }
 
-/// The quantized GELU epilogue of a matmul (`matchGeluRequant`) on one packed
-/// core tile, as a call of the `gelu` ukernel with its scales as arguments.
+/// The GELU epilogue of a matmul on one packed core tile as a call of the
+/// `gelu` ukernel: int8 (`matchGeluRequant`, with its scales as arguments) or
+/// bf16 (`matchGeluTruncF`).
 static FailureOr<IREE::Codegen::UKernelOpInterface> matchGeluDAGForUKernel(
     RewriterBase &rewriter, Operation *op, const std::string &ukernelName,
     const std::string &ukernelObjectName) {
   std::optional<GeluRequant> gelu = matchGeluRequant(op);
-  if (!gelu) return rewriter.notifyMatchFailure(op, "is not a quantized GELU");
+  if (!gelu && !matchGeluTruncF(op))
+    return rewriter.notifyMatchFailure(op, "is not a GELU epilogue");
   auto linalgOp = cast<linalg::LinalgOp>(op);
   Value input = linalgOp.getDpsInputOperand(0)->get();
   Value output = linalgOp.getDpsInitOperand(0)->get();
@@ -441,11 +443,13 @@ static FailureOr<IREE::Codegen::UKernelOpInterface> matchGeluDAGForUKernel(
     constantOp->setAttr("amdaie.lift", rewriter.getUnitAttr());
     return constantOp;
   };
+  SmallVector<Value> inputs{input};
+  if (gelu) {
+    inputs.append({f32(gelu->inScale), f32(1.0f / gelu->outScale),
+                   f32(gelu->zeroPoint)});
+  }
   auto genericMicroKernelOp = rewriter.create<IREE::Codegen::UKernelGenericOp>(
-      loc, outType, fn.name,
-      ValueRange{input, f32(gelu->inScale), f32(1.0f / gelu->outScale),
-                 f32(gelu->zeroPoint)},
-      output, ValueRange{},
+      loc, outType, fn.name, inputs, output, ValueRange{},
       /*fn_def_attrs=*/rewriter.getDictionaryAttr(fn.defAttrs),
       /*strided_outer_dims=*/0);
   return cast<IREE::Codegen::UKernelOpInterface>(
