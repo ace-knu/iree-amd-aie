@@ -261,11 +261,30 @@ static iree_status_t iree_hal_amdxdna_direct_command_buffer_wait_events(
       memory_barriers, buffer_barrier_count, buffer_barriers);
 }
 
+static iree_status_t iree_hal_amdxdna_direct_command_buffer_flush_chains(
+    iree_hal_amdxdna_direct_command_buffer* command_buffer);
+
+// The transfers below run on the host as they are recorded, while cmd_chain
+// mode defers the dispatches recorded before them to end(): submit those first
+// so that a transfer sees (and does not overwrite under) their results.
+static iree_status_t iree_hal_amdxdna_direct_command_buffer_flush_before_transfer(
+    iree_hal_command_buffer_t* base_command_buffer) {
+  iree_hal_amdxdna_direct_command_buffer* command_buffer =
+      IREE_HAL_AMDXDNA_CHECKED_VTABLE_CAST(
+          base_command_buffer, iree_hal_amdxdna_direct_command_buffer_vtable,
+          iree_hal_amdxdna_direct_command_buffer);
+  if (!command_buffer->device->cmd_chain) return iree_ok_status();
+  return iree_hal_amdxdna_direct_command_buffer_flush_chains(command_buffer);
+}
+
 static iree_status_t iree_hal_amdxdna_direct_command_buffer_update_buffer(
     iree_hal_command_buffer_t* base_command_buffer, const void* source_buffer,
     iree_host_size_t source_offset, iree_hal_buffer_ref_t target_ref,
     iree_hal_update_flags_t flags) {
   IREE_TRACE_ZONE_BEGIN(z0);
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
+      z0, iree_hal_amdxdna_direct_command_buffer_flush_before_transfer(
+              base_command_buffer));
 
   const uint8_t* src =
       reinterpret_cast<const uint8_t*>(source_buffer) + source_offset;
@@ -298,6 +317,9 @@ static iree_status_t iree_hal_amdxdna_direct_command_buffer_fill_buffer(
     iree_hal_buffer_ref_t target_ref, const void* pattern,
     iree_host_size_t pattern_length, iree_hal_fill_flags_t flags) {
   IREE_TRACE_ZONE_BEGIN(z0);
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
+      z0, iree_hal_amdxdna_direct_command_buffer_flush_before_transfer(
+              base_command_buffer));
 
   iree_hal_amdxdna_native_buffer_t* target_device_buffer =
       iree_hal_amdxdna_buffer_handle(
@@ -336,6 +358,9 @@ static iree_status_t iree_hal_amdxdna_direct_command_buffer_copy_buffer(
     iree_hal_buffer_ref_t source_ref, iree_hal_buffer_ref_t target_ref,
     iree_hal_copy_flags_t flags) {
   IREE_TRACE_ZONE_BEGIN(z0);
+  IREE_RETURN_AND_END_ZONE_IF_ERROR(
+      z0, iree_hal_amdxdna_direct_command_buffer_flush_before_transfer(
+              base_command_buffer));
 
   // Copy via generic host mappings so a copy that crosses the device boundary
   // (one endpoint an amdxdna BO, the other an llvm-cpu heap buffer) works. Both

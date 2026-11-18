@@ -247,6 +247,47 @@ epilogue 를 벡터로 만드는 길:
 - A 의 경로(벡터화 -> aievec op -> aie2p intrinsic)가 한 연산에서 동작한다. add, min/max, cmp/sel, float 변환 등을
   같은 방식으로 늘리면 일반 경로가 된다.
 
+## 7.4 디스패치 고정 비용과 cmd_chain (11/18)
+
+- `normal_run` 에 임시 trace 구간을 넣어 쪼갠 BERT int8 NPU 디스패치(중앙값, trace 빌드): 명령열 BO 할당 + 복사 +
+  sync 약 1 us, command 구성 8 us, 제출 후 완료 대기(`submit_and_wait`) 179 us, 디스패치 전체 219 us.
+  가장 작은 QK^T(약 0.8 M MAC)도 약 100 us 라 디스패치당 약 100 us 가 연산과 무관한 바닥이다.
+  패치는 `_local/fixedcost/disp/fc_zones.patch`(커밋 안 함).
+- 추론 1 회마다 NPU 버퍼 할당/해제 86 회(trace 중앙값 각 16 us). `--device_allocator=caching` 은 amdxdna 에서 segfault.
+- `--amdxdna_cmd_chain=1`(팀원 구현, 옵트인): command buffer 안의 디스패치를 ERT_CMD_CHAIN 하나로 제출. BERT int8
+  21.3 -> 18.2 ms(제출 96 -> 36 회, 출력 바이트 동일). 제출 왕복이 약 50 us/회로 보인다.
+- cmd_chain 의 순서 문제 하나를 고쳤다: chain 모드는 디스패치를 end() 까지 미루는데 같은 command buffer 의
+  fill/copy/update 는 기록 즉시 호스트에서 돈다. 그 앞에 쌓인 chain 을 먼저 제출한다(`direct_command_buffer.cc`).
+- **cmd_chain 은 VGG int8(corr 0.12), VGG bf16(NaN), ViT int8(corr 0.07)의 출력을 틀리게 한다.** BERT 두 개와
+  ViT bf16 은 맞다. 위 수정을 빼도 같아서 원래 구현의 문제다. chain 경로는 I/O 주소를 컴파일러의 host patch
+  table 로 명령열 BD 에 직접 쓰는데, 그 부분을 의심한다(미확인). 고칠 때까지 쓰지 않는다.
+
+## 7.5 6 조합, 같은 수정 수준 (11/18)
+
+같은 수정 수준: int8 은 gelu ukernel + 재양자화 벡터화, bf16 은 gelu ukernel(bf16 형태, 아래), 둘 다 GELU 를
+FC1 에 붙여 NPU(`--epilogue elementwise`). 공통: 1 열 + 자동 계획/합치기(측정표 3 개), 상수 빼기, 무한 루프 +
+`--amdxdna_context_reuse=8`. cmd_chain 없음. 10 회 중앙값.
+
+- bf16 gelu ukernel: `matchGeluTruncF`(f32 -> x * 0.5 * (1 + erf(x / sqrt2)) -> truncf bf16)를 `gelu_bf16`(f32 를 bf16
+  으로, tanh 형, `vtanh`, round half to even)으로. 층별 상수 없음. 단독 검증(32x768x3072, numpy erf GELU 기준):
+  ukernel corr 0.99986 maxabs 0.0197, 스칼라 erf 0.99995 / 0.0115.
+- VGG int8 의 NPU 디스패치 16 개는 epilogue 가 없다(matmul 만, i32 출력). bias, 재양자화, ReLU 는 CPU.
+
+| 모델 | 지난주 (rp-on-dev) | 오늘 | CPU 전용 | NPU / 고유 PDI | corr (CPU 기준) |
+|---|---:|---:|---:|---|---|
+| BERT int8 | 279 ms | **21.3 ms** (chain 19.0) | 9.9 ms | 96 / 1 | 0.83199 |
+| BERT bf16 | 271 ms | **29.1 ms** (chain 25.8) | 11.1 ms | 96 / 1 | 0.99911, top-1 같음 |
+| ViT int8 | 635 ms | **243 ms** | 105 ms | 96 / 1 | 0.988~0.990, top-1 같음 |
+| ViT bf16 | 544 ms | **206 ms** | 145 ms | 97 / 2 | 0.99972, top-1 같음 |
+| VGG16 int8 | 127 ms | **116 ms** | 62.9 ms | 16 / 7 | 1.00000 |
+| VGG16 bf16 | 105 ms | **86.3 ms** | 75.2 ms | 16 / 8 | 0.99994 |
+
+- BERT bf16 은 GELU CPU 때(같은 vmfb 재측정 32.7 ms, chain) 대비 약 7 ms 빨라졌고 CPU 디스패치 114 -> 102.
+  11/18 오전의 38.1 ms(5 회)는 측정 흔들림이었다(같은 vmfb 10 회 재측정 35.1 / chain 32.7 ms).
+- ViT int8 기준 출력은 저장된 CPU 기준이 두 종류(컴파일 설정별)라 corr 이 0.988 / 0.990.
+- ViT bf16 의 patch embedding conv 는 강등 버그 우회(`--iree-amdaie-demote-convolutions=false`)로 CPU f32.
+  포크 `DemoteContractionInputs.cpp:90` 은 아직 `getPrunedAttributeList`(업스트림 수정 `1d34a283f` 미반영).
+
 ## 8. 남은 것
 
 - (나중에 고려) bias 를 K 로 접지 않고 scale 처럼 명령열(txn)로 코어 데이터 메모리에 쓰기.
