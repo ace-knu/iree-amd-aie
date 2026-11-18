@@ -173,7 +173,11 @@ static std::optional<std::pair<Value, double>> matchScale(Value value) {
   return std::nullopt;
 }
 
-std::optional<GeluRequant> matchGeluRequant(Operation *op) {
+/// The requantization tail of an elementwise i32 -> i8 generic's body,
+///   roundeven(v) [+ zp] -> clamp(-128, 127) -> fptosi
+/// with an integer constant zp: v and zp.
+static std::optional<std::pair<Value, double>> matchRequantTail(
+    Operation *op) {
   auto genericOp = dyn_cast_if_present<linalg::GenericOp>(op);
   if (!genericOp || !linalg::isElementwise(genericOp) ||
       genericOp.getNumDpsInputs() != 1 || genericOp.getNumDpsInits() != 1)
@@ -196,7 +200,6 @@ std::optional<GeluRequant> matchGeluRequant(Operation *op) {
     return nullptr;
   };
 
-  // The requantization tail, from the yield back.
   auto fptosi = dyn_cast_if_present<arith::FPToSIOp>(
       body->getTerminator()->getOperand(0).getDefiningOp());
   if (!fptosi) return std::nullopt;
@@ -214,7 +217,37 @@ std::optional<GeluRequant> matchGeluRequant(Operation *op) {
   if (zeroPoint != std::round(zeroPoint)) return std::nullopt;
   auto roundOp = v.getDefiningOp<math::RoundEvenOp>();
   if (!roundOp) return std::nullopt;
-  v = roundOp.getOperand();
+  return std::make_pair(roundOp.getOperand(), zeroPoint);
+}
+
+std::optional<double> matchRequant(Operation *op) {
+  std::optional<std::pair<Value, double>> tail = matchRequantTail(op);
+  if (!tail || tail->second != 0.0) return std::nullopt;
+  Value v = tail->first;
+  double scale = 1.0;
+  while (std::optional<std::pair<Value, double>> step = matchScale(v)) {
+    scale *= step->second;
+    v = step->first;
+  }
+  auto sitofp = v.getDefiningOp<arith::SIToFPOp>();
+  Block *body = cast<linalg::GenericOp>(op).getBody();
+  if (!sitofp || sitofp.getIn() != body->getArgument(0) || scale <= 0.0 ||
+      !std::isfinite(scale))
+    return std::nullopt;
+  return scale;
+}
+
+std::optional<GeluRequant> matchGeluRequant(Operation *op) {
+  std::optional<std::pair<Value, double>> tail = matchRequantTail(op);
+  if (!tail) return std::nullopt;
+  Block *body = cast<linalg::GenericOp>(op).getBody();
+  auto constantOf = [](Value v) -> std::optional<double> {
+    FloatAttr attr;
+    if (!matchPattern(v, m_Constant(&attr))) return std::nullopt;
+    return attr.getValueAsDouble();
+  };
+  Value v = tail->first;
+  double zeroPoint = tail->second;
 
   // x * (1 + erf(x * k)) * factor, the constant factor in any number of steps.
   double factor = 1.0;

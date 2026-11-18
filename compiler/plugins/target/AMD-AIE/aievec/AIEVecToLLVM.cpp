@@ -470,11 +470,51 @@ class SRSOpConversion : public mlir::ConvertOpToLLVMPattern<aievec::SRSOp> {
  private:
   AMDAIE::AMDAIEDevice device;
 
+  /// aie2p: v16acc64 -> v16int8, as the 32-lane srs to int16 and a pack to
+  /// int8 on the low half. Rounds half to even and saturates: the control
+  /// registers are set here, each time (two scalar moves).
+  LogicalResult lowerAie2P(aievec::SRSOp op, OpAdaptor adaptor,
+                           ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    auto srcType = cast<VectorType>(op.getSource().getType());
+    auto resType = cast<VectorType>(op.getResult().getType());
+    if (srcType != VectorType::get({16}, rewriter.getI64Type()) ||
+        resType != VectorType::get({16}, rewriter.getI8Type())) {
+      op.emitWarning() << "aievec.srs " << srcType << " -> " << resType
+                       << " is not supported on aie2p.\n";
+      return failure();
+    }
+    auto i32 = [&](int32_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
+                                      rewriter.getI32IntegerAttr(value));
+    };
+    // Control register 1: rounding mode, 12 = round half to even
+    // (conv_even); register 0: saturation mode, 1 = saturate.
+    xllvm::AIEVec2PSetCtrlRegIntrOp::create(rewriter, loc, i32(1), i32(12));
+    xllvm::AIEVec2PSetCtrlRegIntrOp::create(rewriter, loc, i32(0), i32(1));
+    SmallVector<int32_t> lanes32 = llvm::to_vector(llvm::seq<int32_t>(0, 32));
+    SmallVector<int32_t> lanes16 = llvm::to_vector(llvm::seq<int32_t>(0, 16));
+    Value src = adaptor.getSource();
+    Value wide = LLVM::ShuffleVectorOp::create(rewriter, loc, src, src, lanes32);
+    Value shift = adaptor.getShift();
+    if (shift.getType() != rewriter.getI32Type())
+      shift = LLVM::TruncOp::create(rewriter, loc, rewriter.getI32Type(), shift);
+    Value i16s = xllvm::AIEVec2PI512V32Acc64SrsIntrOp::create(
+        rewriter, loc, VectorType::get({32}, rewriter.getI16Type()), wide,
+        shift, i32(1));
+    Value i8s = xllvm::AIEVec2PPackI512I8I16IntrOp::create(
+        rewriter, loc, VectorType::get({32}, rewriter.getI8Type()), i16s,
+        i32(1));
+    rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(op, i8s, i8s, lanes16);
+    return success();
+  }
+
   LogicalResult matchAndRewrite(
       aievec::SRSOp op, OpAdaptor adaptor,
       ConversionPatternRewriter &rewriter) const override {
-    assert(AMDAIE::isAie2(device) && "SRSOp currently only supports AIE2.");
     Location loc = op.getLoc();
+    if (AMDAIE::isAie2P(device)) return lowerAie2P(op, adaptor, rewriter);
+    assert(AMDAIE::isAie2(device) && "SRSOp currently only supports AIE2.");
 
     Value result = op.getResult();
     VectorType resultType = cast<VectorType>(result.getType());
@@ -606,6 +646,64 @@ class SRSOpConversion : public mlir::ConvertOpToLLVMPattern<aievec::SRSOp> {
       rewriter.replaceOp(op, srsIntrOp);
     }
 
+    return success();
+  }
+};
+
+/// aie2p: `vector<16xi32>` x `vector<16xi16>` -> `vector<16xi64>`, as
+/// aie_api's int32 x int16 multiply: the high 16-bit halves of `lhs` (signed)
+/// times `rhs` into a zeroed accumulator, then the low halves (unsigned) times
+/// `rhs` added to that accumulator shifted left by 16. `rhs` must be a splat
+/// (its 16 lanes are repeated to the 32 the 16x16 MAC reads).
+class MulElemOpConversion
+    : public mlir::ConvertOpToLLVMPattern<aievec::MulElemOp> {
+ public:
+  MulElemOpConversion(LLVMTypeConverter &converter, AMDAIE::AMDAIEDevice device)
+      : mlir::ConvertOpToLLVMPattern<aievec::MulElemOp>(converter),
+        device(device) {}
+
+ private:
+  AMDAIE::AMDAIEDevice device;
+
+  LogicalResult matchAndRewrite(
+      aievec::MulElemOp op, OpAdaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Type i16 = rewriter.getI16Type(), i32 = rewriter.getI32Type(),
+         i64 = rewriter.getI64Type();
+    if (!AMDAIE::isAie2P(device) ||
+        op.getLhs().getType() != VectorType::get({16}, i32) ||
+        op.getRhs().getType() != VectorType::get({16}, i16) ||
+        op.getResult().getType() != VectorType::get({16}, i64)) {
+      op.emitWarning() << "aievec.mul_elem is only supported on aie2p as "
+                          "vector<16xi32> x vector<16xi16>.\n";
+      return failure();
+    }
+    auto cst = [&](int32_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, i32,
+                                      rewriter.getI32IntegerAttr(value));
+    };
+    Value lhs = adaptor.getLhs();
+    Value undef = LLVM::UndefOp::create(rewriter, loc, lhs.getType());
+    // vshuffle mode 2: the low 16 bits of each lane; mode 3: the high 16 bits.
+    Value lo = xllvm::AIEVec2PVectorShuffleIntrOp::create(
+        rewriter, loc, VectorType::get({16}, i32), lhs, undef, cst(2));
+    Value hi = xllvm::AIEVec2PVectorShuffleIntrOp::create(
+        rewriter, loc, VectorType::get({16}, i32), lhs, undef, cst(3));
+    Value rhs = adaptor.getRhs();
+    Value rhs32 = LLVM::ShuffleVectorOp::create(
+        rewriter, loc, rhs, rhs, llvm::to_vector(llvm::seq<int32_t>(0, 32)));
+    Value acc = LLVM::UndefOp::create(rewriter, loc, VectorType::get({32}, i64));
+    // Configuration words (DataPathConfiguration): 64-bit accumulator lanes
+    // (amode 1), 16x16 multiply (bmode 3), elementwise (cmode 2), Y signed;
+    // first: X signed and the accumulator input zeroed (859); second: X
+    // unsigned and the accumulator input shifted left by 16 (1370).
+    acc = xllvm::AIEVec2PMacConfAcc64IntrOp::create(
+        rewriter, loc, VectorType::get({32}, i64), hi, rhs32, acc, cst(859));
+    acc = xllvm::AIEVec2PMacConfAcc64IntrOp::create(
+        rewriter, loc, VectorType::get({32}, i64), lo, rhs32, acc, cst(1370));
+    rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(
+        op, acc, acc, llvm::to_vector(llvm::seq<int32_t>(0, 16)));
     return success();
   }
 };
@@ -998,7 +1096,8 @@ struct ConvertAIEVecToLLVMPass
 
     patterns.add<UPSOpConversion, SRSOpConversion, FoldAIECastOps,
                  ShuffleOpConversion, ExtOpConversion, ShiftOpConversion,
-                 MatMulOpConversion>(converter, maybeDevice.value());
+                 MatMulOpConversion, MulElemOpConversion>(converter,
+                                                          maybeDevice.value());
 
     LLVMConversionTarget target(getContext());
 

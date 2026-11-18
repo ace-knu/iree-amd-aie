@@ -102,6 +102,7 @@ struct AMDAIEOptions {
   bool mergePdisAuto{false};
   std::string mergePdisCostTable;
   bool liftCoreConstants{false};
+  bool vectorizeRequantization{false};
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -455,6 +456,14 @@ struct AMDAIEOptions {
             "Comma-separated JSON files of measured steady dispatch times "
             "(arrays of {m, k, n, \"1\", \"2\", \"4\", \"8\"} in ms) used by "
             "--iree-amdaie-merge-pdis-auto before its roofline estimate."));
+
+    binder.opt<bool>(
+        "iree-amdaie-vectorize-requantization", vectorizeRequantization,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Vectorize the int8 requantization epilogue of contractions (16 "
+            "lanes: int32 x int16 multiply, then shift, round half to even "
+            "and saturate) instead of leaving it a scalar loop."));
 
     binder.opt<bool>(
         "iree-amdaie-lift-core-constants", liftCoreConstants,

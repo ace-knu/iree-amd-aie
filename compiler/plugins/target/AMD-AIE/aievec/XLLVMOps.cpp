@@ -45,7 +45,9 @@ llvm::CallInst *createExternalLLVMIntrinsicCall(
     Operation *intrOp, llvm::StringRef intrinsicName) {
   llvm::Type *resTy = nullptr;
   unsigned numResults = intrOp->getNumResults();
-  if (numResults == 1)
+  if (numResults == 0)
+    resTy = builder.getVoidTy();
+  else if (numResults == 1)
     resTy = moduleTranslation.convertType(*(intrOp->getResultTypes().begin()));
   else if (numResults > 1) {
     SmallVector<llvm::Type *> resTys;

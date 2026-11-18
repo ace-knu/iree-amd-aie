@@ -4,24 +4,24 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Constant lifting: the i64 and f32 constants of an AIE core marked
+// Constant lifting: the integer and f32 constants of an AIE core marked
 // amdaie.lift (the multiplier and shift of an int8 requantization, see
-// AMDAIEIntegerRequantization, and the scales passed to the gelu ukernel,
-// which differ per layer) move out of the core
-// code into a small buffer in the core's data memory, which the dispatch's own
-// transaction fills before the DMAs start. Dispatches that only differ in
-// such constants (the same matmul in different layers) then get identical
-// core code and so identical PDI bytes, and share one hardware context; the
-// values travel in the per-dispatch npu instructions.
+// AMDAIEIntegerRequantization and AMDAIEVectorizeRequantization, and the
+// scales passed to the gelu ukernel, which differ per layer) move out of the
+// core code into a small buffer in the core's data memory, which the
+// dispatch's own transaction fills before the DMAs start. Dispatches that only
+// differ in such constants (the same matmul in different layers) then get
+// identical core code and so identical PDI bytes, and share one hardware
+// context; the values travel in the per-dispatch npu instructions.
 //
 // AMDAIELiftCoreConstants (before buffer address assignment): per core, one
 // `aie.buffer` of i64 with the values in `amdaie.lifted_values` (as 32-bit
-// words, low word first), and each constant replaced by a load from it (an f32
-// through trunci and bitcast). A load goes right before the op that uses the
-// value (the linalg.generic whose body does, or the ukernel call): that is after the core has acquired its first input of the run, so
-// after the transaction wrote the values. A load at the start of the infinite
-// loop's body would run as soon as the previous run ends, before the next
-// dispatch writes its values.
+// words, low word first), and each constant replaced by a load from it (a
+// narrower one through trunci, an f32 then bitcast). A load goes right before
+// the op that uses the value (see `loadAnchor`): that is after the core has
+// acquired its first input of the run, so after the transaction wrote the
+// values. A load at the start of the infinite loop's body would run as soon as
+// the previous run ends, before the next dispatch writes its values.
 //
 // AMDAIEWriteLiftedConstants (after buffer address assignment): a data memory
 // write of each such buffer, prepended to the device's npu instructions.
@@ -45,9 +45,16 @@ namespace {
 
 static constexpr StringLiteral kLiftedValues = "amdaie.lifted_values";
 
-/// The op a load of a lifted value used by `user` goes before: the
-/// linalg.generic whose body holds `user`, else `user` itself.
+/// The op a load of a lifted value used by `user` goes before: the outermost
+/// op marked amdaie.lift_anchor around `user` (a loop that would otherwise
+/// load it every iteration), else the linalg.generic whose body holds `user`,
+/// else `user` itself.
 static Operation *loadAnchor(Operation *user) {
+  Operation *anchor = nullptr;
+  for (Operation *op = user->getParentOp(); op && !isa<xilinx::AIE::CoreOp>(op);
+       op = op->getParentOp())
+    if (op->hasAttr("amdaie.lift_anchor")) anchor = op;
+  if (anchor) return anchor;
   if (auto genericOp = user->getParentOfType<linalg::GenericOp>())
     return genericOp;
   return user;
@@ -61,8 +68,9 @@ class AMDAIELiftCoreConstantsPass
       SmallVector<arith::ConstantOp> constants;
       coreOp.getBody().walk([&](arith::ConstantOp constantOp) {
         if (constantOp->hasAttr("amdaie.lift") &&
-            (constantOp.getType().isInteger(64) ||
+            (constantOp.getType().isSignlessInteger() ||
              constantOp.getType().isF32()) &&
+            constantOp.getType().getIntOrFloatBitWidth() <= 64 &&
             !constantOp->use_empty())
           constants.push_back(constantOp);
       });
@@ -79,8 +87,9 @@ class AMDAIELiftCoreConstantsPass
           /*address=*/nullptr, /*mem_bank=*/nullptr);
       SmallVector<int32_t> bits;
       for (auto [i, constantOp] : llvm::enumerate(constants)) {
-        // An f32 goes in the low word of its i64 slot.
-        bool isF32 = constantOp.getType().isF32();
+        // A narrower value goes in the low bits of its i64 slot.
+        Type type = constantOp.getType();
+        bool isF32 = type.isF32();
         uint64_t value =
             isF32 ? cast<FloatAttr>(constantOp.getValue())
                         .getValue()
@@ -103,6 +112,9 @@ class AMDAIELiftCoreConstantsPass
                 constantOp.getLoc(), builder.getI32Type(), load);
             load = builder.create<arith::BitcastOp>(
                 constantOp.getLoc(), builder.getF32Type(), load);
+          } else if (!type.isInteger(64)) {
+            load = builder.create<arith::TruncIOp>(constantOp.getLoc(), type,
+                                                   load);
           }
           for (OpOperand *use : uses) use->set(load);
         }

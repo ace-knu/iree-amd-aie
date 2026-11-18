@@ -80,6 +80,30 @@ def AIEVec2PVectorShuffleIntrOp :
                    VectorOfLengthAndType<[16], [I32]>:$rhs,
                    I32:$mode)>;
 
+// ----- SRS / PACK -----
+
+// v32acc64 -> v32int16 (shift, round and saturate per the control registers).
+def AIEVec2PI512V32Acc64SrsIntrOp :
+    AIEVec2P_IntrOp<"I512.v32.acc64.srs",
+        [TypeIs<"res", VectorOfLengthAndType<[32], [I16]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[32], [I64]>:$src,
+                   I32:$shift,
+                   I32:$sign)>;
+
+// v32int16 -> v32int8, saturating.
+def AIEVec2PPackI512I8I16IntrOp :
+    AIEVec2P_IntrOp<"pack.I512.I8.I16",
+        [TypeIs<"res", VectorOfLengthAndType<[32], [I8]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[32], [I16]>:$src,
+                   I32:$sign)>;
+
+// ----- CONTROL REGISTERS -----
+
+// Writes a core control register (e.g. 0: saturation mode, 1: rounding mode).
+def AIEVec2PSetCtrlRegIntrOp :
+    AIEVec2P_IntrOp<"set.ctrl.reg", [], /*numResults=*/0>,
+    Arguments<(ins I32:$reg, I32:$value)>;
+
 /////////////////////////////////////
 // Intrinsics for AIE2 ('phoenix') //
 /////////////////////////////////////

@@ -205,9 +205,37 @@ epilogue 를 벡터로 만드는 길:
 
 - A. 컴파일러 경로 전체: elementwise 벡터화 -> 하드웨어 폭(16/32)으로 쪼개기 -> aievec elementwise 연산 ->
   intrinsic. upstream mlir-aie 의 aievec(mul/add/min/max/cmp/sel/ups/srs/bf16 변환)을 aie2p 로 옮기는 일. 나중에.
-- B. 재양자화만: ups(있음) -> 벡터 곱(aievec 에 추가) -> srs(있음, shift + 반올림 + 포화). ukernel 없이
-  모든 int8 재양자화가 벡터가 되고 A 의 첫 단계다. 다음 작업.
+- B. 재양자화만: 벡터 곱(aievec 에 추가) -> srs(shift + 반올림 + 포화). ukernel 없이 모든 int8 재양자화가
+  벡터가 되고 A 의 첫 단계다. 7.3 에서 했다.
 - C. epilogue 종류별 ukernel(재양자화, 재양자화+ReLU, GELU). 가장 빠르지만 새 종류마다 C++ 가 필요하다.
+
+## 7.3 재양자화 벡터화 (`--iree-amdaie-vectorize-requantization`, 11/18)
+
+- `AMDAIEVectorizeRequantization`(코어 코드, buildConvertVectorToAIEVec 직후): `matchRequant`(i32 -> * scale ->
+  roundeven -> clamp(-128, 127) -> i8, zp 0) generic 을, 두 피연산자에 연속인 끝 차원 묶음(패킹된 8x8 타일)이
+  16 의 배수일 때 16 lanes 루프로 바꾼다: `aievec.mul_elem`(i32 x splat i16 M -> acc64) 후 `aievec.srs`(n).
+  M / 2^n 은 15 비트 M 으로 scale 에 가장 가까운 값(상대 약 3e-5, 정수 재양자화의 31 비트보다 거칠다).
+- aievec/XLLVM 에 추가: `aievec.mul_elem`(aie2p: aie_api 의 int32 x int16 곱과 같은 방식, vshuffle 로 16 비트 반쪽을
+  나눠 16x16 MAC 2 번, conf 859 / 1370), aie2p srs(`I512.v32.acc64.srs` + `pack.I512.I8.I16`),
+  `set.ctrl.reg`(srs 마다 반올림 모드 12 = round half to even, 포화 1 을 쓴다).
+- M 과 n 은 `amdaie.lift`. LiftCoreConstants 가 i16/i32 도 받고(로드 후 trunci), 바깥 루프의
+  `amdaie.lift_anchor` 앞에서 한 번 읽는다.
+- 버그 하나: 처음엔 PDI 36 개(136 ms). 뒤따르는 IntegerRequantization(tagLift)의 패턴 드라이버가
+  `vector.broadcast(M 상수)` 를 splat 상수로 접어 표시가 사라졌다. tagLift 일 때 접기와 상수 CSE 를 끈다.
+- 검증(NPU 단독, 32x768x768 matmul + 재양자화, 임의 i8 입력, numpy 정답): 스칼라 0 / 24576 불일치,
+  벡터 1 / 24576(1 LSB, 15 비트 M).
+
+| BERT int8 S=32 (1 열 + 자동 합치기 + 상수 빼기) | exec | 고유 PDI | NPU / CPU | corr (fp32 기준) |
+|---|---:|---:|---|---|
+| GELU CPU | 48.5 ms | 1 | 96 / 76 | 0.82876, maxabs 1.09 |
+| + gelu ukernel | 40.8 ms | 1 | 96 / 64 | 0.82327, maxabs 1.13 |
+| + 재양자화 벡터화 | **27.0 ms** | 1 | 96 / 64 | 0.82400, maxabs 2.81 |
+
+- QKV 디스패치 약 0.45 -> 0.23~0.26 ms, 출력 투영 0.43 -> 0.25 ms.
+- 이 int8 BERT 는 출력이 작은 변화에 크게 흔들린다: GELU CPU 와 gelu ukernel 출력끼리도 corr 0.83, 위 셋끼리
+  0.83~0.84. fp32 기준 corr 은 셋 다 0.82~0.83 이다. maxabs 가 2.81 로 커진 원인은 아직 보지 않았다.
+- A 의 경로(벡터화 -> aievec op -> aie2p intrinsic)가 한 연산에서 동작한다. add, min/max, cmp/sel, float 변환 등을
+  같은 방식으로 늘리면 일반 경로가 된다.
 
 ## 8. 남은 것
 

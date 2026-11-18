@@ -146,6 +146,18 @@ def AMDAIEIntegerRequantization :
   ];
 }
 
+def AMDAIEVectorizeRequantization :
+    Pass<"iree-amdaie-vectorize-requantization", "ModuleOp"> {
+  let summary = "Vectorize the int8 requantization epilogue in core code as aievec.mul_elem (i32 x i16 multiplier) and aievec.srs (shift, round half to even, saturate).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEVectorizeRequantizationPass()";
+  let options = [
+    Option<"tagLift", "tag-lift", "bool", /*default=*/"false",
+      "Mark the multiplier and shift with amdaie.lift, for "
+      "AMDAIELiftCoreConstants.">
+  ];
+}
+
 def AMDAIEExpandRoundEven :
     Pass<"iree-amdaie-expand-round-even", "ModuleOp"> {
   let summary = "Expand math.roundeven into exact integer operations on the float bits (Peano has no lowering for the LLVM float rounding intrinsics nor for llvm.copysign).";

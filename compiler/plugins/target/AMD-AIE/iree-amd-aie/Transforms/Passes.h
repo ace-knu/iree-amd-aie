@@ -20,7 +20,8 @@ void addAMDAIEObjectFifoLoweringPasses(
     bool enableCoalescingLoops, bool enableCollapsingUnitDims,
     OutliningStrategy enableFunctionOutlining, int outliningLoopInCallCount,
     bool insertLoopAroundCoreBlock, uint32_t numCols, bool emitCtrlPkt,
-    uint32_t coreStackSize, bool reprogramDmas, bool liftCoreConstants = false);
+    uint32_t coreStackSize, bool reprogramDmas, bool liftCoreConstants = false,
+    bool vectorizeRequantization = false);
 
 /// Add passes to lower from MLIR-AIR through AIE. This is
 /// currently the default passes used for lowering after IREEs tiling.
@@ -33,7 +34,8 @@ void addMLIRAIRLoweringPasses(OpPassManager &passManager, AMDAIEDevice device,
 /// currently the default passes used for lowering from AIE dialect.
 void addMLIRAIELoweringPasses(OpPassManager &passManager,
                               TilePassPipeline useTilePipeline,
-                              bool liftCoreConstants = false);
+                              bool liftCoreConstants = false,
+                              bool vectorizeRequantization = false);
 
 /// Populates passes needed to lower linalg/arith/math ops to LLVM dialect via
 /// the structured ops path. The pass manager `pm` here operate on the module
@@ -48,7 +50,7 @@ void buildAMDAIETransformPassPipeline(
     int outliningLoopInCallCount, bool insertLoopAroundCoreBlock,
     bool emitCtrlPkt, uint32_t coreStackSize, bool reprogramDmas,
     PoolCoreSplit poolCoreSplit, PoolColumnsPolicy poolColumnsPolicy,
-    bool liftCoreConstants = false);
+    bool liftCoreConstants = false, bool vectorizeRequantization = false);
 
 /// Populates passes needed to lower the IR via a Pack-Peel based approach.
 void addPackPeelBasedPassPipeline(OpPassManager &passManager,
@@ -125,6 +127,10 @@ std::unique_ptr<Pass> createAMDAIEExpandRoundEvenPass();
 /// Rewrite constant-scale float requantization tails as integer arithmetic.
 std::unique_ptr<Pass> createAMDAIEIntegerRequantizationPass(
     AMDAIEIntegerRequantizationOptions options = {});
+
+/// Vectorize the int8 requantization epilogue in core code.
+std::unique_ptr<Pass> createAMDAIEVectorizeRequantizationPass(
+    AMDAIEVectorizeRequantizationOptions options = {});
 
 /// Replace transcendental math ops with polynomial approximations.
 std::unique_ptr<Pass> createAMDAIEApproximateMathFunctionsPass();

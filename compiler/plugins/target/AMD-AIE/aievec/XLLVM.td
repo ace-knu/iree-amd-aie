@@ -33,7 +33,7 @@ class ExtIntrOpBase<string opName,
       auto *inst = ::mlir::iree_compiler::aievec::xllvm::createExternalLLVMIntrinsicCall(builder,
                         moduleTranslation, &opInst, "llvm.}] # enumName # [{");
       (void) inst;
-      $res = inst;
+      }] # !if(!gt(numResults, 0), "$res = inst;", "") # [{
     }];
     string mlirBuilder = "";
     list<int> llvmArgIndices = [];

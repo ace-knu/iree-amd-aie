@@ -128,6 +128,24 @@ def AIEVec_SRSOp:
   let hasFolder = 1;
 }
 
+def AIEVec_MulElemOp:
+  AIEVec_Op<"mul_elem", [Pure]>,
+  Arguments<(ins AnyVectorOfNonZeroRank:$lhs, AnyVectorOfNonZeroRank:$rhs)>,
+  Results<(outs AnyVectorOfNonZeroRank:$result)> {
+  let summary = "AIE elementwise multiply into an accumulator";
+  let description = [{
+    Lane-wise product of `lhs` and `rhs` into accumulator lanes. Supported for
+    aie2p (strix): `vector<16xi32>` x `vector<16xi16>` -> `vector<16xi64>`,
+    with `rhs` a splat (a requantization multiplier), as two 16x16 MACs on
+    the halves of `lhs`.
+    `$result = mul_elem($lhs, $rhs)`
+  }];
+  let assemblyFormat = [{$lhs `,` $rhs attr-dict `:` type($lhs) `,` type($rhs)
+                         `->` type($result)}];
+  // The supported types are checked where it is lowered (per device).
+  let hasVerifier = 0;
+}
+
 def AIEVec_MatMulOp:
   AIEVec_Op<"matmul", [Pure, AllTypesMatch<["acc", "result"]>]>,
    Arguments<(ins AnyVectorOfNonZeroRank:$lhs,

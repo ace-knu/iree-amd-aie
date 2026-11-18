@@ -255,7 +255,14 @@ class AMDAIEIntegerRequantizationPass
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
     patterns.add<RequantToInteger>(&getContext(), tagLift);
-    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
+    // Before AMDAIELiftCoreConstants (tagLift), nothing may be folded: a fold
+    // of an op on a marked constant (e.g. a vector.broadcast of
+    // AMDAIEVectorizeRequantization's multiplier) would put the value back
+    // into the code unmarked.
+    GreedyRewriteConfig config;
+    config.enableFolding(!tagLift).enableConstantCSE(!tagLift);
+    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
+                                     config)))
       return signalPassFailure();
   }
 };
