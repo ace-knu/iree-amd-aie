@@ -6,7 +6,7 @@
 
 // Constant lifting: the integer and f32 constants of an AIE core marked
 // amdaie.lift (the multiplier and shift of an int8 requantization, see
-// AMDAIEIntegerRequantization and AMDAIEVectorizeRequantization, and the
+// AMDAIEIntegerRequantization and AMDAIEVectorizeEpilogues, and the
 // scales passed to the gelu ukernel, which differ per layer) move out of the
 // core code into a small buffer in the core's data memory, which the
 // dispatch's own transaction fills before the DMAs start. Dispatches that only

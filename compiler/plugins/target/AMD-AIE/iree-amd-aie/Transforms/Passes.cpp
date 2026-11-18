@@ -910,7 +910,7 @@ void buildAMDAIETransformPassPipeline(
     int callReplication, bool insertLoopAroundCoreBlock, bool enableCtrlPkt,
     uint32_t coreStackSize, bool reprogramDmas, PoolCoreSplit poolCoreSplit,
     PoolColumnsPolicy poolColumnsPolicy, bool liftCoreConstants,
-    bool vectorizeRequantization) {
+    bool vectorizeRequantization, bool vectorizeFloatEpilogues) {
   OpPassManager &modulePassManager = variantPassManager.nest<ModuleOp>();
   {
     FunctionLikeNest funcPassManager(modulePassManager);
@@ -956,7 +956,8 @@ void buildAMDAIETransformPassPipeline(
         enableVectorizationPasses, enableCoalescingLoops,
         enableCollapsingUnitDims, enableFunctionOutlining, callReplication,
         insertLoopAroundCoreBlock, numCols, enableCtrlPkt, coreStackSize,
-        reprogramDmas, liftCoreConstants, vectorizeRequantization);
+        reprogramDmas, liftCoreConstants, vectorizeRequantization,
+        vectorizeFloatEpilogues);
   } else if (useLowerToAIEPipeline == LowerToAIEPassPipeline::AIR) {
     addMLIRAIRLoweringPasses(modulePassManager, device, useTilePipeline,
                              matmulElementwiseFusion,
@@ -983,7 +984,7 @@ void addAMDAIEObjectFifoLoweringPasses(
     OutliningStrategy enableFunctionOutlining, int callReplication,
     bool insertLoopAroundCoreBlock, uint32_t numCols, bool enableCtrlPkt,
     uint32_t coreStackSize, bool reprogramDmas, bool liftCoreConstants,
-    bool vectorizeRequantization) {
+    bool vectorizeRequantization, bool vectorizeFloatEpilogues) {
   passManager.addPass(createEraseHALDescriptorTypeFromMemRefPass());
   passManager.addPass(memref::createFoldMemRefAliasOpsPass());
 
@@ -1165,22 +1166,25 @@ void addAMDAIEObjectFifoLoweringPasses(
 
   // Now lower using the AIE passes from MLIR-AIE.
   addMLIRAIELoweringPasses(passManager, useTilePipeline, liftCoreConstants,
-                           vectorizeRequantization);
+                           vectorizeRequantization, vectorizeFloatEpilogues);
 }
 
 void addMLIRAIELoweringPasses(OpPassManager &pm,
                               TilePassPipeline useTilePipeline,
                               bool liftCoreConstants,
-                              bool vectorizeRequantization) {
+                              bool vectorizeRequantization,
+                              bool vectorizeFloatEpilogues) {
   mlir::iree_compiler::aievec::buildConvertVectorToAIEVec(pm);
 
-  // The int8 requantization epilogue as 16-lane multiply and shift-round-
-  // saturate (it is otherwise left scalar), its multiplier and shift lifted
-  // with the other per-layer constants below.
-  if (vectorizeRequantization) {
-    AMDAIEVectorizeRequantizationOptions options;
+  // Elementwise epilogues (otherwise left scalar) as 16-lane aievec ops: the
+  // int8 requantization (its multiplier and shift lifted with the other
+  // per-layer constants below) and f32 multiply/add/subtract chains.
+  if (vectorizeRequantization || vectorizeFloatEpilogues) {
+    AMDAIEVectorizeEpiloguesOptions options;
+    options.requant = vectorizeRequantization;
+    options.floatOps = vectorizeFloatEpilogues;
     options.tagLift = liftCoreConstants;
-    pm.addPass(createAMDAIEVectorizeRequantizationPass(options));
+    pm.addPass(createAMDAIEVectorizeEpiloguesPass(options));
   }
 
   // Per-layer constants (e.g. requantization scales) out of the core code, so

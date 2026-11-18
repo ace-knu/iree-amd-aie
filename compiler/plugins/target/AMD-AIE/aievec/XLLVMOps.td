@@ -97,6 +97,52 @@ def AIEVec2PPackI512I8I16IntrOp :
     Arguments<(ins VectorOfLengthAndType<[32], [I16]>:$src,
                    I32:$sign)>;
 
+// ----- BF16 MAC (fp32 accumulators) -----
+
+def AIEVec2PBfMulConfIntrOp :
+    AIEVec2P_IntrOp<"I512.I512.ACC1024.bf.mul.conf",
+        [TypeIs<"res", VectorOfLengthAndType<[32], [F32]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[32], [BF16]>:$lhs,
+                   VectorOfLengthAndType<[32], [BF16]>:$rhs,
+                   I32:$conf)>;
+
+def AIEVec2PBfMacConfIntrOp :
+    AIEVec2P_IntrOp<"I512.I512.ACC1024.bf.mac.conf",
+        [TypeIs<"res", VectorOfLengthAndType<[32], [F32]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[32], [BF16]>:$lhs,
+                   VectorOfLengthAndType<[32], [BF16]>:$rhs,
+                   VectorOfLengthAndType<[32], [F32]>:$acc,
+                   I32:$conf)>;
+
+// acc - lhs * rhs.
+def AIEVec2PBfMscConfIntrOp :
+    AIEVec2P_IntrOp<"I512.I512.ACC1024.bf.msc.conf",
+        [TypeIs<"res", VectorOfLengthAndType<[32], [F32]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[32], [BF16]>:$lhs,
+                   VectorOfLengthAndType<[32], [BF16]>:$rhs,
+                   VectorOfLengthAndType<[32], [F32]>:$acc,
+                   I32:$conf)>;
+
+// v32accfloat -> v32bf16 (rounding per the control registers).
+def AIEVec2PV32AccFloatToV32BF16IntrOp :
+    AIEVec2P_IntrOp<"v32accfloat.to.v32bf16",
+        [TypeIs<"res", VectorOfLengthAndType<[32], [BF16]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[32], [F32]>:$src)>;
+
+def AIEVec2PAccFloatAddConfIntrOp :
+    AIEVec2P_IntrOp<"ACC2048.accfloat.add.conf",
+        [TypeIs<"res", VectorOfLengthAndType<[64], [F32]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[64], [F32]>:$lhs,
+                   VectorOfLengthAndType<[64], [F32]>:$rhs,
+                   I32:$conf)>;
+
+def AIEVec2PAccFloatSubConfIntrOp :
+    AIEVec2P_IntrOp<"ACC2048.accfloat.sub.conf",
+        [TypeIs<"res", VectorOfLengthAndType<[64], [F32]>>]>,
+    Arguments<(ins VectorOfLengthAndType<[64], [F32]>:$lhs,
+                   VectorOfLengthAndType<[64], [F32]>:$rhs,
+                   I32:$conf)>;
+
 // ----- CONTROL REGISTERS -----
 
 // Writes a core control register (e.g. 0: saturation mode, 1: rounding mode).

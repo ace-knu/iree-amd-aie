@@ -478,6 +478,9 @@ class SRSOpConversion : public mlir::ConvertOpToLLVMPattern<aievec::SRSOp> {
     Location loc = op.getLoc();
     auto srcType = cast<VectorType>(op.getSource().getType());
     auto resType = cast<VectorType>(op.getResult().getType());
+    if (srcType == VectorType::get({16}, rewriter.getF32Type()) &&
+        resType == VectorType::get({16}, rewriter.getBF16Type()))
+      return lowerAie2PToBF16(op, adaptor, rewriter);
     if (srcType != VectorType::get({16}, rewriter.getI64Type()) ||
         resType != VectorType::get({16}, rewriter.getI8Type())) {
       op.emitWarning() << "aievec.srs " << srcType << " -> " << resType
@@ -506,6 +509,26 @@ class SRSOpConversion : public mlir::ConvertOpToLLVMPattern<aievec::SRSOp> {
         rewriter, loc, VectorType::get({32}, rewriter.getI8Type()), i16s,
         i32(1));
     rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(op, i8s, i8s, lanes16);
+    return success();
+  }
+
+  /// aie2p: v16accfloat -> v16bf16, rounding to nearest even (arith.truncf's
+  /// rounding; the control register is set here, each time).
+  LogicalResult lowerAie2PToBF16(aievec::SRSOp op, OpAdaptor adaptor,
+                                 ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    auto i32 = [&](int32_t value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
+                                      rewriter.getI32IntegerAttr(value));
+    };
+    xllvm::AIEVec2PSetCtrlRegIntrOp::create(rewriter, loc, i32(1), i32(12));
+    Value src = adaptor.getSource();
+    Value wide = LLVM::ShuffleVectorOp::create(
+        rewriter, loc, src, src, llvm::to_vector(llvm::seq<int32_t>(0, 32)));
+    Value bf16s = xllvm::AIEVec2PV32AccFloatToV32BF16IntrOp::create(
+        rewriter, loc, VectorType::get({32}, rewriter.getBF16Type()), wide);
+    rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(
+        op, bf16s, bf16s, llvm::to_vector(llvm::seq<int32_t>(0, 16)));
     return success();
   }
 
@@ -655,6 +678,35 @@ class SRSOpConversion : public mlir::ConvertOpToLLVMPattern<aievec::SRSOp> {
 /// times `rhs` into a zeroed accumulator, then the low halves (unsigned) times
 /// `rhs` added to that accumulator shifted left by 16. `rhs` must be a splat
 /// (its 16 lanes are repeated to the 32 the 16x16 MAC reads).
+/// The fp32 lanes of `v` (16 or 32 wide) as 32 lanes, the upper ones unused
+/// when `v` has 16.
+static Value widenTo32(ConversionPatternRewriter &rewriter, Location loc,
+                       Value v) {
+  if (cast<VectorType>(v.getType()).getNumElements() == 32) return v;
+  return LLVM::ShuffleVectorOp::create(
+      rewriter, loc, v, v, llvm::to_vector(llvm::seq<int32_t>(0, 32)));
+}
+
+/// `v` (32 fp32 lanes) as three bf16 vectors whose sum is `v` to fp32
+/// precision: hi = bf16(v), mid = bf16(v - hi), lo = bf16(v - hi - mid).
+static std::array<Value, 3> splitToBF16(ConversionPatternRewriter &rewriter,
+                                        Location loc, Value v, Value one,
+                                        Value conf) {
+  auto v32bf16 = VectorType::get({32}, rewriter.getBF16Type());
+  auto v32f32 = VectorType::get({32}, rewriter.getF32Type());
+  std::array<Value, 3> parts;
+  Value rest = v;
+  for (int i = 0; i < 3; ++i) {
+    parts[i] = xllvm::AIEVec2PV32AccFloatToV32BF16IntrOp::create(
+        rewriter, loc, v32bf16, rest);
+    if (i < 2) {
+      rest = xllvm::AIEVec2PBfMscConfIntrOp::create(rewriter, loc, v32f32,
+                                                    parts[i], one, rest, conf);
+    }
+  }
+  return parts;
+}
+
 class MulElemOpConversion
     : public mlir::ConvertOpToLLVMPattern<aievec::MulElemOp> {
  public:
@@ -665,12 +717,49 @@ class MulElemOpConversion
  private:
   AMDAIE::AMDAIEDevice device;
 
+  /// fp32 x fp32 as aie_api does it: both split into three bf16 parts, the
+  /// nine partial products accumulated in fp32, smallest first.
+  LogicalResult lowerF32(aievec::MulElemOp op, OpAdaptor adaptor,
+                         ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    // Configuration word 60: fp32 accumulator lanes (amode 2), bf16 x bf16
+    // (bmode 3), elementwise (cmode 1).
+    Value conf = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
+                                          rewriter.getI32IntegerAttr(60));
+    auto v32bf16 = VectorType::get({32}, rewriter.getBF16Type());
+    auto v32f32 = VectorType::get({32}, rewriter.getF32Type());
+    Value one = LLVM::ConstantOp::create(
+        rewriter, loc, v32bf16,
+        DenseElementsAttr::get(v32bf16, rewriter.getFloatAttr(
+                                            rewriter.getBF16Type(), 1.0)));
+    std::array<Value, 3> a = splitToBF16(
+        rewriter, loc, widenTo32(rewriter, loc, adaptor.getLhs()), one, conf);
+    std::array<Value, 3> b = splitToBF16(
+        rewriter, loc, widenTo32(rewriter, loc, adaptor.getRhs()), one, conf);
+    // (i, j) pairs from the smallest partial product to the largest.
+    static constexpr std::pair<int, int> kOrder[] = {
+        {2, 2}, {2, 1}, {1, 2}, {2, 0}, {1, 1}, {0, 2}, {1, 0}, {0, 1}, {0, 0}};
+    Value acc = xllvm::AIEVec2PBfMulConfIntrOp::create(
+        rewriter, loc, v32f32, a[kOrder[0].first], b[kOrder[0].second], conf);
+    for (auto [i, j] : ArrayRef(kOrder).drop_front()) {
+      acc = xllvm::AIEVec2PBfMacConfIntrOp::create(rewriter, loc, v32f32, a[i],
+                                                   b[j], acc, conf);
+    }
+    rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(
+        op, acc, acc, llvm::to_vector(llvm::seq<int32_t>(0, 16)));
+    return success();
+  }
+
   LogicalResult matchAndRewrite(
       aievec::MulElemOp op, OpAdaptor adaptor,
       ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     Type i16 = rewriter.getI16Type(), i32 = rewriter.getI32Type(),
          i64 = rewriter.getI64Type();
+    VectorType v16f32 = VectorType::get({16}, rewriter.getF32Type());
+    if (AMDAIE::isAie2P(device) && op.getLhs().getType() == v16f32 &&
+        op.getRhs().getType() == v16f32 && op.getResult().getType() == v16f32)
+      return lowerF32(op, adaptor, rewriter);
     if (!AMDAIE::isAie2P(device) ||
         op.getLhs().getType() != VectorType::get({16}, i32) ||
         op.getRhs().getType() != VectorType::get({16}, i16) ||
@@ -707,6 +796,51 @@ class MulElemOpConversion
     return success();
   }
 };
+
+/// aie2p: `vector<16xf32>` lhs +/- rhs on the fp32 accumulator adder.
+template <typename SrcOpTy, typename IntrOpTy>
+class AddSubElemOpConversion : public mlir::ConvertOpToLLVMPattern<SrcOpTy> {
+ public:
+  AddSubElemOpConversion(LLVMTypeConverter &converter,
+                         AMDAIE::AMDAIEDevice device)
+      : mlir::ConvertOpToLLVMPattern<SrcOpTy>(converter), device(device) {}
+
+ private:
+  AMDAIE::AMDAIEDevice device;
+
+  LogicalResult matchAndRewrite(
+      SrcOpTy op, typename SrcOpTy::Adaptor adaptor,
+      ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    if (!AMDAIE::isAie2P(device) ||
+        op.getType() != VectorType::get({16}, rewriter.getF32Type())) {
+      op.emitWarning() << op->getName()
+                       << " is only supported on aie2p as vector<16xf32>.\n";
+      return failure();
+    }
+    // The 16 lanes, then 48 unused (poison) ones.
+    SmallVector<int32_t> mask(64, -1);
+    for (int32_t i = 0; i < 16; ++i) mask[i] = i;
+    auto widen = [&](Value v) -> Value {
+      return LLVM::ShuffleVectorOp::create(rewriter, loc, v, v, mask);
+    };
+    Value conf = LLVM::ConstantOp::create(rewriter, loc, rewriter.getI32Type(),
+                                          rewriter.getI32IntegerAttr(60));
+    Value sum = IntrOpTy::create(
+        rewriter, loc, VectorType::get({64}, rewriter.getF32Type()),
+        widen(adaptor.getLhs()), widen(adaptor.getRhs()), conf);
+    rewriter.replaceOpWithNewOp<LLVM::ShuffleVectorOp>(
+        op, sum, sum, llvm::to_vector(llvm::seq<int32_t>(0, 16)));
+    return success();
+  }
+};
+
+using AddElemOpConversion =
+    AddSubElemOpConversion<aievec::AddElemOp,
+                           xllvm::AIEVec2PAccFloatAddConfIntrOp>;
+using SubElemOpConversion =
+    AddSubElemOpConversion<aievec::SubElemOp,
+                           xllvm::AIEVec2PAccFloatSubConfIntrOp>;
 
 class MatMulOpConversion
     : public mlir::ConvertOpToLLVMPattern<aievec::MatMulOp> {
@@ -1096,8 +1230,8 @@ struct ConvertAIEVecToLLVMPass
 
     patterns.add<UPSOpConversion, SRSOpConversion, FoldAIECastOps,
                  ShuffleOpConversion, ExtOpConversion, ShiftOpConversion,
-                 MatMulOpConversion, MulElemOpConversion>(converter,
-                                                          maybeDevice.value());
+                 MatMulOpConversion, MulElemOpConversion, AddElemOpConversion,
+                 SubElemOpConversion>(converter, maybeDevice.value());
 
     LLVMConversionTarget target(getContext());
 

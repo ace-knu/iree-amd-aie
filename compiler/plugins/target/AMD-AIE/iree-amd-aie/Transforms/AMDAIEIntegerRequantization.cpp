@@ -257,7 +257,7 @@ class AMDAIEIntegerRequantizationPass
     patterns.add<RequantToInteger>(&getContext(), tagLift);
     // Before AMDAIELiftCoreConstants (tagLift), nothing may be folded: a fold
     // of an op on a marked constant (e.g. a vector.broadcast of
-    // AMDAIEVectorizeRequantization's multiplier) would put the value back
+    // AMDAIEVectorizeEpilogues's multiplier) would put the value back
     // into the code unmarked.
     GreedyRewriteConfig config;
     config.enableFolding(!tagLift).enableConstantCSE(!tagLift);

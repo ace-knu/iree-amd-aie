@@ -103,6 +103,7 @@ struct AMDAIEOptions {
   std::string mergePdisCostTable;
   bool liftCoreConstants{false};
   bool vectorizeRequantization{false};
+  bool vectorizeFloatEpilogues{false};
   bool matmulElementwiseFusion{false};
   // Bound to a single global flag, and this options struct is per plugin
   // session rather than per declared device, so every amd-aie device global in
@@ -464,6 +465,14 @@ struct AMDAIEOptions {
             "Vectorize the int8 requantization epilogue of contractions (16 "
             "lanes: int32 x int16 multiply, then shift, round half to even "
             "and saturate) instead of leaving it a scalar loop."));
+
+    binder.opt<bool>(
+        "iree-amdaie-vectorize-float-epilogues", vectorizeFloatEpilogues,
+        llvm::cl::cat(category),
+        llvm::cl::desc(
+            "Vectorize f32 multiply/add/subtract epilogues of contractions "
+            "(e.g. an attention scale; with a final truncf to bf16) instead of "
+            "leaving them a scalar loop with a soft-float call per op."));
 
     binder.opt<bool>(
         "iree-amdaie-lift-core-constants", liftCoreConstants,

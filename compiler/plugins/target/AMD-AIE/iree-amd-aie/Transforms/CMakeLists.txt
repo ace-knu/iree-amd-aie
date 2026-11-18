@@ -53,7 +53,7 @@ iree_cc_library(
     "AMDAIEExpandFloatMinMax.cpp"
     "AMDAIEExpandRoundEven.cpp"
     "AMDAIEIntegerRequantization.cpp"
-    "AMDAIEVectorizeRequantization.cpp"
+    "AMDAIEVectorizeEpilogues.cpp"
     "AMDAIEApproximateMathFunctions.cpp"
     "AMDAIEFoldBiasIntoReduction.cpp"
     "AMDAIELimitFusedInputs.cpp"

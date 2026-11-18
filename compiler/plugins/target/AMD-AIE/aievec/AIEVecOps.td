@@ -135,14 +135,43 @@ def AIEVec_MulElemOp:
   let summary = "AIE elementwise multiply into an accumulator";
   let description = [{
     Lane-wise product of `lhs` and `rhs` into accumulator lanes. Supported for
-    aie2p (strix): `vector<16xi32>` x `vector<16xi16>` -> `vector<16xi64>`,
-    with `rhs` a splat (a requantization multiplier), as two 16x16 MACs on
-    the halves of `lhs`.
+    aie2p (strix):
+    - `vector<16xi32>` x `vector<16xi16>` -> `vector<16xi64>`, with `rhs` a
+      splat (a requantization multiplier), as two 16x16 MACs on the halves of
+      `lhs`;
+    - `vector<16xf32>` x `vector<16xf32>` -> `vector<16xf32>`, as nine bf16
+      MACs on three-bf16 splits of both (the core has no fp32 multiplier).
     `$result = mul_elem($lhs, $rhs)`
   }];
   let assemblyFormat = [{$lhs `,` $rhs attr-dict `:` type($lhs) `,` type($rhs)
                          `->` type($result)}];
   // The supported types are checked where it is lowered (per device).
+  let hasVerifier = 0;
+}
+
+def AIEVec_AddElemOp:
+  AIEVec_Op<"add_elem", [Pure, AllTypesMatch<["lhs", "rhs", "result"]>]>,
+  Arguments<(ins AnyVectorOfNonZeroRank:$lhs, AnyVectorOfNonZeroRank:$rhs)>,
+  Results<(outs AnyVectorOfNonZeroRank:$result)> {
+  let summary = "AIE elementwise add";
+  let description = [{
+    Lane-wise `lhs + rhs`. Supported for aie2p: `vector<16xf32>`, on the fp32
+    accumulator adder.
+  }];
+  let assemblyFormat = [{$lhs `,` $rhs attr-dict `:` type($result)}];
+  let hasVerifier = 0;
+}
+
+def AIEVec_SubElemOp:
+  AIEVec_Op<"sub_elem", [Pure, AllTypesMatch<["lhs", "rhs", "result"]>]>,
+  Arguments<(ins AnyVectorOfNonZeroRank:$lhs, AnyVectorOfNonZeroRank:$rhs)>,
+  Results<(outs AnyVectorOfNonZeroRank:$result)> {
+  let summary = "AIE elementwise subtract";
+  let description = [{
+    Lane-wise `lhs - rhs`. Supported for aie2p: `vector<16xf32>`, on the fp32
+    accumulator adder.
+  }];
+  let assemblyFormat = [{$lhs `,` $rhs attr-dict `:` type($result)}];
   let hasVerifier = 0;
 }
 

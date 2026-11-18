@@ -146,12 +146,17 @@ def AMDAIEIntegerRequantization :
   ];
 }
 
-def AMDAIEVectorizeRequantization :
-    Pass<"iree-amdaie-vectorize-requantization", "ModuleOp"> {
-  let summary = "Vectorize the int8 requantization epilogue in core code as aievec.mul_elem (i32 x i16 multiplier) and aievec.srs (shift, round half to even, saturate).";
+def AMDAIEVectorizeEpilogues :
+    Pass<"iree-amdaie-vectorize-epilogues", "ModuleOp"> {
+  let summary = "Vectorize elementwise contraction epilogues in core code as aievec ops: the int8 requantization (mul_elem + srs) and f32 multiply/add/subtract chains.";
   let constructor =
-      "mlir::iree_compiler::AMDAIE::createAMDAIEVectorizeRequantizationPass()";
+      "mlir::iree_compiler::AMDAIE::createAMDAIEVectorizeEpiloguesPass()";
   let options = [
+    Option<"requant", "requant", "bool", /*default=*/"true",
+      "Vectorize the int8 requantization epilogue.">,
+    Option<"floatOps", "float-ops", "bool", /*default=*/"true",
+      "Vectorize f32 multiply/add/subtract epilogues (with a final truncf to "
+      "bf16).">,
     Option<"tagLift", "tag-lift", "bool", /*default=*/"false",
       "Mark the multiplier and shift with amdaie.lift, for "
       "AMDAIELiftCoreConstants.">
