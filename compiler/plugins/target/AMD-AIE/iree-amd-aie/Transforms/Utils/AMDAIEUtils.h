@@ -86,10 +86,13 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
 bool isGemvShape(int64_t m, bool transposeB);
 
 /// Returns true if the GEMV pipeline takes a matmul with these operand element
-/// types: float ones (bf16, f32). It has no vectorized integer path (an i8
-/// matmul fails on a `vector.transpose`), so an integer M == 1 matmul stays
+/// types: float ones (bf16, f32), and i8 ones when its tile goes to the int8
+/// matvec ukernel (`int8Matvec`, see `hasGemvMatvecUKernel`). It has no
+/// vectorized integer path of its own (an i8 matmul fails on a
+/// `vector.transpose`), so without the ukernel an integer M == 1 matmul stays
 /// on pack-peel, padded in M. Shared like `isGemvShape`.
-bool isGemvElementType(Type lhsElemType, Type rhsElemType);
+bool isGemvElementType(Type lhsElemType, Type rhsElemType,
+                       bool int8Matvec = false);
 
 /// Returns true if `op` is a unary elementwise epilogue of `result`: a
 /// `linalg.generic` whose only input is `result`, with one init and identity

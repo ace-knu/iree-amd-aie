@@ -112,11 +112,11 @@ static std::optional<PaddingMultiples> getPaddingMultiples(
   std::optional<int64_t> numRows = getConfigNumRows(target);
   std::optional<int64_t> numCols = getConfigNumColumns(target);
   if (!device || !numRows || !numCols) return std::nullopt;
+  bool useMatvec =
+      hasGemvMatvecUKernel(*device, target.getConfiguration(), lhsElemType,
+                           rhsElemType, accElemType);
   if (gemvCandidate && isGemvShape(m, transposeB) &&
-      isGemvElementType(lhsElemType, rhsElemType)) {
-    bool useMatvec =
-        hasGemvMatvecUKernel(*device, target.getConfiguration(), lhsElemType,
-                             rhsElemType, accElemType);
+      isGemvElementType(lhsElemType, rhsElemType, useMatvec)) {
     return PaddingMultiples{
         /*m=*/1,
         /*n=*/getConfigGemvPadN(target)

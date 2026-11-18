@@ -114,6 +114,7 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
       {"matmul", {"bf16", "bf16", "f32"}, /*transposeB=*/true},
       {"matmul", {"i8", "i8", "i32"}, /*transposeB=*/false},
       {"matvec", {"bf16", "bf16", "f32"}, /*transposeB=*/true},
+      {"matvec", {"i8", "i8", "i32"}, /*transposeB=*/true},
       {"zero_fill", {"f32"}, /*transposeB=*/false},
       {"zero_fill", {"i32"}, /*transposeB=*/false},
       {"trunci", {"i32", "i8"}, /*transposeB=*/false},
@@ -138,8 +139,9 @@ bool hasUKernelTemplate(AMDAIEDevice device, StringRef ukernelName,
 
 bool isGemvShape(int64_t m, bool transposeB) { return m == 1 && transposeB; }
 
-bool isGemvElementType(Type lhsElemType, Type rhsElemType) {
-  return isa<FloatType>(lhsElemType) && isa<FloatType>(rhsElemType);
+bool isGemvElementType(Type lhsElemType, Type rhsElemType, bool int8Matvec) {
+  if (isa<FloatType>(lhsElemType) && isa<FloatType>(rhsElemType)) return true;
+  return int8Matvec && lhsElemType.isInteger(8) && rhsElemType.isInteger(8);
 }
 
 bool isUnaryElementwiseEpilogue(Operation *op, Value result) {

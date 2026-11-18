@@ -229,6 +229,46 @@ void matvec_vectorized(uint32_t m, const bfloat16 *__restrict a,
   ::aie::set_rounding(saved_rounding);
 }
 
+/*
+Int8 matrix-vector multiplication: the same contract as `matvec_vectorized`
+(c[0..m) += a . b, a row-major m x k), int8 operands with int32 sums. Four rows
+at a time share each loaded chunk of b; each row keeps a 64-lane int32
+accumulator of elementwise products, reduced once at the end.
+*/
+template <uint32_t k>
+void matvec_i8(uint32_t m, const int8_t *__restrict a,
+               const int8_t *__restrict b, int32_t *__restrict c) {
+  constexpr uint32_t r = 64;
+  static_assert(k % r == 0);
+  constexpr uint32_t chunks = k / r;
+  uint32_t row = 0;
+  for (; row + 4 <= m; row += 4, a += 4 * k, c += 4) {
+    aie::accum<acc32, r> acc0 = aie::zeros<acc32, r>();
+    aie::accum<acc32, r> acc1 = aie::zeros<acc32, r>();
+    aie::accum<acc32, r> acc2 = aie::zeros<acc32, r>();
+    aie::accum<acc32, r> acc3 = aie::zeros<acc32, r>();
+    AIE_LOOP_MIN_ITERATION_COUNT(chunks)
+    for (uint32_t i = 0; i < chunks; i++) {
+      aie::vector<int8_t, r> bv = aie::load_v<r>(b + i * r);
+      acc0 = aie::mac(acc0, aie::load_v<r>(a + i * r), bv);
+      acc1 = aie::mac(acc1, aie::load_v<r>(a + k + i * r), bv);
+      acc2 = aie::mac(acc2, aie::load_v<r>(a + 2 * k + i * r), bv);
+      acc3 = aie::mac(acc3, aie::load_v<r>(a + 3 * k + i * r), bv);
+    }
+    c[0] += aie::reduce_add(acc0.template to_vector<int32_t>());
+    c[1] += aie::reduce_add(acc1.template to_vector<int32_t>());
+    c[2] += aie::reduce_add(acc2.template to_vector<int32_t>());
+    c[3] += aie::reduce_add(acc3.template to_vector<int32_t>());
+  }
+  for (; row < m; row++, a += k, c++) {
+    aie::accum<acc32, r> acc = aie::zeros<acc32, r>();
+    AIE_LOOP_MIN_ITERATION_COUNT(chunks)
+    for (uint32_t i = 0; i < chunks; i++)
+      acc = aie::mac(acc, aie::load_v<r>(a + i * r), aie::load_v<r>(b + i * r));
+    c[0] += aie::reduce_add(acc.template to_vector<int32_t>());
+  }
+}
+
 // clang-format off
 extern "C" {
 
@@ -239,6 +279,12 @@ extern "C" {
             unsigned offsetA, float *c_out, unsigned offsetC) {                 \
     matvec_vectorized<VEC_SIZE, K>(N, a_in + offsetA, b_in + offsetB,           \
                                    c_out + offsetC);                            \
+  }
+
+#define matvec_instance_i8_i8_i32(name, N, K)                                   \
+  void name(const int8_t *b_in, unsigned offsetB, const int8_t *a_in,           \
+            unsigned offsetA, int32_t *c_out, unsigned offsetC) {               \
+    matvec_i8<K>(N, a_in + offsetA, b_in + offsetB, c_out + offsetC);           \
   }
 
 // The compiler passes the functions a device calls as `UK_INSTANCES`, a list
