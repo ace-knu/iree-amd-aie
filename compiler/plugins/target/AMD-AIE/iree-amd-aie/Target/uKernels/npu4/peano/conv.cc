@@ -46,6 +46,21 @@ constexpr unsigned kS = 8;  // input channels per mmul
 constexpr unsigned kT = 8;  // output channels per mmul
 using MMUL = aie::mmul<kR, kS, kT, bfloat16, bfloat16, accauto>;
 
+// The tap and channel-group loops of a block are not software-pipelined.
+// Their trip counts are small (KH x KW taps of ICT / 8 groups), and the
+// pipelined schedule overlaps the bfp16 conversions of several iterations
+// with the 2x2 accumulators, more than the registers hold: it spilled them
+// inside the loop and took 640 to 896 bytes of stack (k3x3, k3x1), which with
+// the core's own frame exceeded the 1 KiB the cores get (a 3x1 conv failed to
+// link). Unpipelined, every instance takes 320 bytes. `UK_CONV_TAP_PIPELINE`
+// (`--iree-amdaie-ukernel-extra-defines`) restores the pipelined loops, for
+// measurements.
+#ifdef UK_CONV_TAP_PIPELINE
+#define CONV_TAP_LOOP
+#else
+#define CONV_TAP_LOOP _Pragma("clang loop pipeline(disable)")
+#endif
+
 // Concatenates 8 vectors of 8 into one row-major 8 x 8 tile.
 template <typename T>
 static inline aie::vector<T, 64> concat8(const aie::vector<T, 8> (&rows)[8]) {
@@ -104,11 +119,14 @@ static inline void convBlock(const bfloat16 *__restrict in,
     C11 = MMUL(loadC<OCT>(pC1 + kT));
   }
 
+  CONV_TAP_LOOP
   for (unsigned kh = 0; kh < KH; ++kh) {
+    CONV_TAP_LOOP
     for (unsigned kw = 0; kw < KW; ++kw) {
       const bfloat16 *__restrict pA0 = in + ((oh + kh) * IW + ow + kw) * kS;
       const bfloat16 *__restrict pB0 =
           filt + (kh * KW + kw) * groups * filtGroupStride + oc * kS;
+      CONV_TAP_LOOP
       for (unsigned g = 0; g < groups; ++g) {
         const bfloat16 *__restrict pA = pA0 + g * inGroupStride;
         const bfloat16 *__restrict pB = pB0 + g * filtGroupStride;
