@@ -123,6 +123,13 @@ def AMDAIEFoldBiasIntoContractionDispatches :
       "mlir::iree_compiler::AMDAIE::createAMDAIEFoldBiasIntoContractionDispatchesPass()";
 }
 
+def AMDAIENormalizeConvDispatches :
+    Pass<"iree-amdaie-normalize-conv-dispatches", "ModuleOp"> {
+  let summary = "Rewrite the conv of NPU native conv dispatches into the form the native conv pipeline takes at the Flow dispatch boundary (unit window loops IREE folded away put back, the filter relaid out to FHWC, a named conv generalized).";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIENormalizeConvDispatchesPass()";
+}
+
 def AMDAIEChunkConvDispatches :
     Pass<"iree-amdaie-chunk-conv-dispatches", "ModuleOp"> {
   let summary = "Split the output rows of NPU native conv dispatches into halo chunks over the array columns at the Flow dispatch boundary (host gather of the input chunks, FHWC filter constant, chunked output read back as rows).";

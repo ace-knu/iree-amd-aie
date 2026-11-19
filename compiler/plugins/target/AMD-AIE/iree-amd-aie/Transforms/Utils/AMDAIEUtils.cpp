@@ -977,12 +977,57 @@ bool isMaxPoolingOp(linalg::LinalgOp linalgOp) {
   return succeeded(getMaxPoolingDims(linalgOp));
 }
 
-FailureOr<ConvDims> getConvDims(linalg::LinalgOp linalgOp) {
+FailureOr<MatmulLoops> getMatmulLoops(linalg::LinalgOp linalgOp) {
+  if (linalgOp.getNumDpsInputs() != 2 || linalgOp.getNumDpsInits() != 1 ||
+      linalgOp.getNumLoops() != 3 || linalgOp.getNumReductionLoops() != 1)
+    return failure();
+  Block *body = linalgOp.getBlock();
+  if (!body) return failure();
+  auto yieldOp = dyn_cast<linalg::YieldOp>(body->getTerminator());
+  if (!yieldOp || yieldOp.getNumOperands() != 1 ||
+      !bodyMatcherForMatmulLikeOps(yieldOp.getOperand(0), body))
+    return failure();
+  auto loopsOf = [&](OpOperand *operand) -> SmallVector<unsigned> {
+    AffineMap map = linalgOp.getMatchingIndexingMap(operand);
+    SmallVector<unsigned> loops;
+    for (AffineExpr e : map.getResults()) {
+      auto d = dyn_cast<AffineDimExpr>(e);
+      if (!d) return {};
+      loops.push_back(d.getPosition());
+    }
+    return loops;
+  };
+  SmallVector<unsigned> a = loopsOf(linalgOp.getDpsInputOperand(0));
+  SmallVector<unsigned> b = loopsOf(linalgOp.getDpsInputOperand(1));
+  SmallVector<unsigned> c = loopsOf(linalgOp.getDpsInitOperand(0));
+  if (a.size() != 2 || b.size() != 2 || c.size() != 2) return failure();
+  SmallVector<utils::IteratorType> iters = linalgOp.getIteratorTypesArray();
+  MatmulLoops loops{c[0], c[1], 0};
+  if (loops.m == loops.n || iters[loops.m] != utils::IteratorType::parallel ||
+      iters[loops.n] != utils::IteratorType::parallel)
+    return failure();
+  loops.k = 3 - loops.m - loops.n;
+  auto isPair = [](ArrayRef<unsigned> v, unsigned x, unsigned y) {
+    return (v[0] == x && v[1] == y) || (v[0] == y && v[1] == x);
+  };
+  if (iters[loops.k] != utils::IteratorType::reduction ||
+      !isPair(a, loops.m, loops.k) || !isPair(b, loops.n, loops.k))
+    return failure();
+  return loops;
+}
+
+FailureOr<Conv2DMatch> matchConv2D(linalg::LinalgOp linalgOp) {
   if (linalgOp.getNumDpsInputs() != 2 || linalgOp.getNumDpsInits() != 1)
     return failure();
-  if (linalgOp.getNumReductionLoops() != 3) return failure();
+  // A matmul (IREE's form of a 1x1 conv over the flattened pixels) also reads
+  // as a conv whose one input row is its K, which it is not meant to be.
+  if (succeeded(getMatmulLoops(linalgOp))) return failure();
+  unsigned numLoops = linalgOp.getNumLoops();
   unsigned numPar = linalgOp.getNumParallelLoops();
-  if (numPar != 3 && numPar != 4) return failure();
+  unsigned numRed = linalgOp.getNumReductionLoops();
+  if (numPar < 1 || numPar > 4 || numRed < 1 || numRed > 3 ||
+      numPar + numRed != numLoops)
+    return failure();
   Block *body = linalgOp.getBlock();
   if (!body) return failure();
   auto yieldOp = dyn_cast<linalg::YieldOp>(body->getTerminator());
@@ -991,6 +1036,9 @@ FailureOr<ConvDims> getConvDims(linalg::LinalgOp linalgOp) {
     return failure();
 
   SmallVector<utils::IteratorType> iters = linalgOp.getIteratorTypesArray();
+  auto isPar = [&](unsigned d) {
+    return iters[d] == utils::IteratorType::parallel;
+  };
   AffineMap inMap =
       linalgOp.getMatchingIndexingMap(linalgOp.getDpsInputOperand(0));
   AffineMap filterMap =
@@ -1005,49 +1053,127 @@ FailureOr<ConvDims> getConvDims(linalg::LinalgOp linalgOp) {
   // Output: identity over the parallel loops, which come first.
   if (outMap.getNumResults() != numPar) return failure();
   for (auto [i, e] : llvm::enumerate(outMap.getResults())) {
-    if (dimPos(e) != i || iters[i] != utils::IteratorType::parallel)
-      return failure();
+    if (dimPos(e) != i || !isPar(i)) return failure();
   }
-  ConvDims dims;
-  unsigned first = numPar - 3;
-  if (first == 1) dims.n = 0;
-  dims.oh = first;
-  dims.ow = first + 1;
-  dims.oc = first + 2;
 
-  // Input: (n, oh + kh, ow + kw, ic), unit strides and dilations.
-  if (inMap.getNumResults() != numPar) return failure();
-  if (dims.n && dimPos(inMap.getResult(0)) != dims.n) return failure();
-  unsigned outDim, winDim;
-  int64_t stride;
-  if (!matchStridedDimExpr(inMap.getResult(first), iters, outDim, winDim,
-                           stride) ||
-      outDim != dims.oh || stride != 1)
-    return failure();
-  dims.kh = winDim;
-  if (!matchStridedDimExpr(inMap.getResult(first + 1), iters, outDim, winDim,
-                           stride) ||
-      outDim != dims.ow || stride != 1)
-    return failure();
-  dims.kw = winDim;
-  std::optional<unsigned> ic = dimPos(inMap.getResult(first + 2));
-  if (!ic || iters[*ic] != utils::IteratorType::reduction ||
-      *ic == dims.kh || *ic == dims.kw || dims.kh == dims.kw)
-    return failure();
-  dims.ic = *ic;
+  // Filter: plain loops, each once; its one parallel loop (if any) is oc.
+  Conv2DMatch m;
+  for (AffineExpr e : filterMap.getResults()) {
+    std::optional<unsigned> d = dimPos(e);
+    if (!d || llvm::is_contained(m.filterLoops, *d)) return failure();
+    m.filterLoops.push_back(*d);
+    if (isPar(*d)) {
+      if (m.oc) return failure();
+      m.oc = *d;
+    }
+  }
+  // Every reduction loop is a filter dim.
+  for (unsigned d = 0; d < numLoops; ++d)
+    if (!isPar(d) && !llvm::is_contained(m.filterLoops, d)) return failure();
 
-  // Filter: (kh, kw, ic, oc) or (oc, kh, kw, ic).
-  if (filterMap.getNumResults() != 4) return failure();
-  SmallVector<std::optional<unsigned>> f;
-  for (AffineExpr e : filterMap.getResults()) f.push_back(dimPos(e));
-  using Dims = SmallVector<std::optional<unsigned>>;
-  if (f == Dims{dims.kh, dims.kw, dims.ic, dims.oc}) {
-    dims.filterOcFirst = false;
-  } else if (f == Dims{dims.oc, dims.kh, dims.kw, dims.ic}) {
-    dims.filterOcFirst = true;
+  // Input: each dim reads a loop, or an output loop plus a window loop (unit
+  // stride). Record each dim's (output loop, window loop).
+  struct InDim {
+    std::optional<unsigned> out, win;
+  };
+  SmallVector<InDim> in;
+  for (AffineExpr e : inMap.getResults()) {
+    InDim d;
+    if (std::optional<unsigned> p = dimPos(e)) {
+      if (isPar(*p))
+        d.out = *p;
+      else
+        d.win = *p;
+    } else {
+      unsigned o, w;
+      int64_t stride;
+      if (!matchStridedDimExpr(e, iters, o, w, stride) || stride != 1)
+        return failure();
+      d.out = o;
+      d.win = w;
+    }
+    if (d.out && d.out == m.oc) return failure();
+    in.push_back(d);
+  }
+  // The last dim is the input channels when it reads a lone reduction loop.
+  unsigned numSpatial = in.size();
+  if (!in.empty() && !in.back().out) {
+    m.ic = *in.back().win;
+    m.inIC = in.size() - 1;
+    --numSpatial;
+  }
+  // Before it: (n, H, W), (H, W) or (W).
+  unsigned first = 0;
+  if (numSpatial == 3) {
+    if (in[0].win || !in[0].out) return failure();
+    m.n = in[0].out;
+    m.inN = 0;
+    first = 1;
+  } else if (numSpatial == 0 || numSpatial > 3) {
+    return failure();
+  }
+  auto takeSpatial = [&](unsigned idx, std::optional<unsigned> &o,
+                         std::optional<unsigned> &w,
+                         std::optional<unsigned> &pos) {
+    o = in[idx].out;
+    w = in[idx].win;
+    pos = idx;
+  };
+  if (numSpatial - first == 2) {
+    takeSpatial(first, m.oh, m.kh, m.inH);
+    takeSpatial(first + 1, m.ow, m.kw, m.inW);
   } else {
-    return failure();
+    takeSpatial(first, m.ow, m.kw, m.inW);
   }
+
+  // Every loop has exactly one role.
+  SmallVector<unsigned> roles;
+  for (std::optional<unsigned> r : {m.n, m.oh, m.ow, m.oc, m.kh, m.kw, m.ic})
+    if (r) roles.push_back(*r);
+  llvm::sort(roles);
+  if (roles.size() != numLoops ||
+      std::adjacent_find(roles.begin(), roles.end()) != roles.end())
+    return failure();
+  // The output dims (the parallel loops in order) keep the (n, oh, ow, oc)
+  // order.
+  std::optional<unsigned> prev;
+  for (std::optional<unsigned> r : {m.n, m.oh, m.ow, m.oc}) {
+    if (!r) continue;
+    if (prev && *r < *prev) return failure();
+    prev = r;
+  }
+  // The filter has exactly the loops among (kh, kw, ic, oc).
+  unsigned numFilterRoles = 0;
+  for (std::optional<unsigned> r : {m.oc, m.kh, m.kw, m.ic})
+    numFilterRoles += r.has_value();
+  if (m.filterLoops.size() != numFilterRoles) return failure();
+  for (unsigned d : m.filterLoops)
+    if (d == m.n || d == m.oh || d == m.ow) return failure();
+  // No window and not both output spatial loops: a matmul.
+  if (!m.kh && !m.kw && !(m.oh && m.ow)) return failure();
+  return m;
+}
+
+FailureOr<ConvDims> getConvDims(linalg::LinalgOp linalgOp) {
+  FailureOr<Conv2DMatch> m = matchConv2D(linalgOp);
+  if (failed(m) || !m->oh || !m->ow || !m->oc || !m->kh || !m->kw || !m->ic)
+    return failure();
+  ConvDims dims;
+  dims.n = m->n;
+  dims.oh = *m->oh;
+  dims.ow = *m->ow;
+  dims.oc = *m->oc;
+  dims.kh = *m->kh;
+  dims.kw = *m->kw;
+  dims.ic = *m->ic;
+  // Filter: (kh, kw, ic, oc) or (oc, kh, kw, ic).
+  ArrayRef<unsigned> f = m->filterLoops;
+  if (f == ArrayRef<unsigned>{dims.kh, dims.kw, dims.ic, dims.oc})
+    dims.filterOcFirst = false;
+  else if (f == ArrayRef<unsigned>{dims.oc, dims.kh, dims.kw, dims.ic})
+    dims.filterOcFirst = true;
+  else
+    return failure();
   return dims;
 }
 

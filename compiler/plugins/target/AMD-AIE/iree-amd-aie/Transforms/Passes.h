@@ -131,6 +131,10 @@ std::unique_ptr<Pass> createAMDAIEFoldBiasIntoContractionDispatchesPass();
 /// halo chunks over the array columns at the Flow dispatch boundary.
 std::unique_ptr<Pass> createAMDAIEChunkConvDispatchesPass();
 
+/// Create a pass rewriting the conv of NPU native conv dispatches into the
+/// form the native conv pipeline takes.
+std::unique_ptr<Pass> createAMDAIENormalizeConvDispatchesPass();
+
 /// Create a pass that lays out the L2 output buffer of a conv tile pipeline
 /// function as one contiguous slice per writing core, in core order.
 std::unique_ptr<Pass> createAMDAIEConvOutputSlicesInOrderPass();

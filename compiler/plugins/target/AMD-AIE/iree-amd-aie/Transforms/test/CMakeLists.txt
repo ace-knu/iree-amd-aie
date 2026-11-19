@@ -92,6 +92,7 @@ iree_lit_test_suite(
     "map_forall_to_cores.mlir"
     "multi_reduction_to_reduction.mlir"
     "none_access_to_temporary_buffer.mlir"
+    "normalize_conv_dispatches.mlir"
     "normalize_loop_bounds.mlir"
     "npu_dma_to_half_dma_cpy_nd.mlir"
     "obj_fifo_bufferization.mlir"

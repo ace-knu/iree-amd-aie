@@ -59,6 +59,7 @@ iree_cc_library(
     "AMDAIECanonicalizeNpuDmaCpyNd.cpp"
     "AMDAIECanonicalizeDoublyStridedOp.cpp"
     "AMDAIEChunkConvDispatches.cpp"
+    "AMDAIENormalizeConvDispatches.cpp"
     "AMDAIECombineStridedOps.cpp"
     "AMDAIEConnectionToFlow.cpp"
     "AMDAIEConvOutputSlicesInOrder.cpp"

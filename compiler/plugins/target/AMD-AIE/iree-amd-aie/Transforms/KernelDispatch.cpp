@@ -837,10 +837,9 @@ static LogicalResult setRootConfigForConvPipeline(
   Type filterElemType =
       getElementTypeOrSelf(linalgOp.getDpsInputOperand(1)->get());
   Type outElemType = getElementTypeOrSelf(linalgOp.getDpsInitOperand(0)->get());
-  bool convUKernel =
-      dims.filterOcFirst && hasConvUKernel(deviceModel.device, ukernelConfig,
-                                           inElemType, filterElemType,
-                                           outElemType);
+  bool wantUKernel = hasConvUKernel(deviceModel.device, ukernelConfig,
+                                    inElemType, filterElemType, outElemType);
+  bool convUKernel = wantUKernel && dims.filterOcFirst;
   FailureOr<ConvTiling> tiling = chooseConvTiling(
       bounds, dims, bytesOf(linalgOp.getDpsInputOperand(0)->get()),
       bytesOf(linalgOp.getDpsInputOperand(1)->get()),
@@ -850,10 +849,14 @@ static LogicalResult setRootConfigForConvPipeline(
     return linalgOp.emitOpError("no native conv tiling fits in ")
            << l1Limit << " bytes of core memory";
   }
-  // Not silent: a conv the Flow phase could not pad for the ukernel (see
-  // `AMDAIEChunkConvDispatches`) runs scalar loops, tens of times slower.
-  if (convUKernel &&
-      !isConvUKernelTile(tiling->owTile, tiling->ocTile, tiling->icTile)) {
+  // Not silent: a conv the Flow phase could not put in the ukernel's form
+  // (see AMDAIENormalizeConvDispatches, `AMDAIEChunkConvDispatches`) runs
+  // scalar loops, tens of times slower.
+  if (wantUKernel && !dims.filterOcFirst) {
+    linalgOp.emitWarning("native conv runs without the conv ukernel: its ")
+        << "filter is HWCF, the ukernel takes an FHWC filter";
+  } else if (convUKernel && !isConvUKernelTile(tiling->owTile, tiling->ocTile,
+                                               tiling->icTile)) {
     linalgOp.emitWarning("native conv runs without the conv ukernel: no core ")
         << "tile of whole micro-tiles (ow % " << kConvUKernelOW << ", oc % "
         << kConvUKernelOC << ", ic % " << kConvUKernelIC << ") fits; picked ow "

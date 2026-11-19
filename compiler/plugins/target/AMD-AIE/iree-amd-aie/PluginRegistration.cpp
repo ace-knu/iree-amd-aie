@@ -113,6 +113,12 @@ struct AMDAIESession
     placementOptions.acceleratePooling = options.acceleratePooling;
     passManager.addPass(
         AMDAIE::createAMDAIEAssignDeviceAffinitiesPass(placementOptions));
+    // Rewrite the conv of native conv dispatches (`native_conv`) into the form
+    // the native conv pipeline takes: unit window loops IREE folded away (1xK,
+    // Kx1, 1x1 convs) put back, the filter relaid out to FHWC (the HWCF of the
+    // channels-last preprocessing, or an OIHW filter that is not a constant).
+    // No-op without such a dispatch.
+    passManager.addPass(AMDAIE::createAMDAIENormalizeConvDispatchesPass());
     // Fold a constant bias fused into an NPU contraction dispatch into K, so
     // the dispatch keeps two inputs (then padded like any other K below).
     // No-op without such a dispatch.

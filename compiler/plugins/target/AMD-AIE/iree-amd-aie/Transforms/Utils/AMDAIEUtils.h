@@ -217,14 +217,59 @@ bool isConv2DNhwcHwcfOp(Operation *linalgOp);
 bool isDepthwiseConv2DNhwcHwcOp(Operation *linalgOp);
 bool isConvOp(linalg::GenericOp linalgOp);
 
-/// Loop dims of a 2-D convolution written as a multiply-accumulate linalg op
-/// (named or generic) with unit strides and dilations, the form the native
-/// conv tile pipeline takes: the output indexes the parallel loops in order as
-/// (n, oh, ow, oc), the input as (n, oh + kh, ow + kw, ic), and the filter as
-/// (kh, kw, ic, oc) (HWCF) or (oc, kh, kw, ic) (FHWC). The leading `n` is
-/// optional: a batch-1 conv reaches the backend with its unit batch folded
-/// away (6 loops), while a conv whose output rows were split into halo chunks
-/// keeps the chunks there (7 loops).
+/// Loops of a 2-D matmul written as a multiply-accumulate linalg op: a
+/// `linalg.matmul` (any operand maps) or a generic with one loop each of M, N
+/// and K, its output [M, N] and each input indexed by plain loop dims in
+/// either order (a transposed LHS [K, M] or RHS [N, K], as IREE gives a 1x1
+/// conv or an ONNX Gemm).
+struct MatmulLoops {
+  unsigned m, n, k;
+};
+FailureOr<MatmulLoops> getMatmulLoops(linalg::LinalgOp linalgOp);
+
+/// Loop dims of a channels-last 2-D convolution written as a
+/// multiply-accumulate linalg op (named or generic) with unit strides and
+/// dilations, in any of the forms IREE hands the Flow phase. In full, the
+/// output indexes the parallel loops in order as (n, oh, ow, oc), the input as
+/// (n, oh + kh, ow + kw, ic), and the filter its loops (kh, kw, ic, oc) in any
+/// order (ONNX's OIHW filter keeps its order when it is not a constant).
+/// IREE's `FoldUnitExtentDims` folds away any unit dim of the conv, which
+/// drops its loop:
+///   * a unit window dim (a 1xK or 1x1 conv): the input reads `oh` alone and
+///     the filter has no kh dim;
+///   * a unit output row or column (an input of height or width 1, or one the
+///     window covers): the input reads `kh` alone, the output has no oh dim;
+///     with both oh and kh unit the input has no H dim either;
+///   * a unit channel count: no ic (input and filter lose the dim) or no oc
+///     (output and filter lose it).
+/// The input dims that remain keep the (n, H, W, IC) order, so they are told
+/// apart by their loops and their order: the last one is the input channels
+/// when it reads a lone reduction loop, and a single spatial dim left is
+/// taken as W. (A lone window loop at the end could also be a W window over a
+/// unit-width output with IC folded; both readings compute the same sums.)
+/// The leading `n` is optional, as in `ConvDims`. A matmul (`getMatmulLoops`)
+/// and a contraction with no window loop and not both output spatial loops do
+/// not match. AMDAIENormalizeConvDispatches rewrites a matched conv of a native
+/// conv dispatch into the form `getConvDims` takes.
+struct Conv2DMatch {
+  /// The loops; none for a unit dim folded away.
+  std::optional<unsigned> n, oh, ow, oc, kh, kw, ic;
+  /// The loop each filter dim indexes, in filter dim order.
+  SmallVector<unsigned> filterLoops;
+  /// The input dim of the batch, the rows, the columns and the channels; none
+  /// for a dim folded away.
+  std::optional<unsigned> inN, inH, inW, inIC;
+};
+FailureOr<Conv2DMatch> matchConv2D(linalg::LinalgOp linalgOp);
+
+/// Loop dims of a 2-D convolution in the form the native conv tile pipeline
+/// takes, a `Conv2DMatch` with both window loops and an HWCF or FHWC filter:
+/// the output indexes the parallel loops in order as (n, oh, ow, oc), the
+/// input as (n, oh + kh, ow + kw, ic), and the filter as (kh, kw, ic, oc)
+/// (HWCF) or (oc, kh, kw, ic) (FHWC). The leading `n` is optional: a batch-1
+/// conv reaches the backend with its unit batch folded away (6 loops), while a
+/// conv whose output rows were split into halo chunks keeps the chunks there
+/// (7 loops).
 struct ConvDims {
   std::optional<unsigned> n;
   unsigned oh, ow, oc, kh, kw, ic;

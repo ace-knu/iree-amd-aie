@@ -9,6 +9,7 @@
 #include "iree-amd-aie/Transforms/Utils/AMDAIEDevicePlacementUtils.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtTypes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
 
@@ -109,8 +110,9 @@ int firstFreeHelperIndex(ModuleOp module) {
     for (StringRef prefix :
          {"pad_executable_", "crop_executable_", "concat_executable_",
           "halo_executable_", "insert_executable_", "filter_executable_",
-          "__padded_constant_",
-          "__bias_folded_weight_", "__conv_fhwc_weight_"}) {
+          "relayout_executable_", "__padded_constant_",
+          "__bias_folded_weight_", "__conv_fhwc_weight_",
+          "__relaid_constant_"}) {
       if (!name.consume_front(prefix)) continue;
       int idx;
       if (!name.getAsInteger(10, idx)) next = std::max(next, idx + 1);
@@ -210,6 +212,93 @@ Value createPaddingDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
   SmallVector<int64_t> offsets(dstShape.size(), 0);
   return createCopyIntoDispatch(rewriter, module, v, splatOp.getResult(),
                                 offsets, hostAffinity, "pad", counter);
+}
+
+DenseElementsAttr relayoutConstant(DenseElementsAttr attr,
+                                   ArrayRef<int64_t> dstShape,
+                                   AffineMap srcMap) {
+  auto type = cast<RankedTensorType>(attr.getType());
+  Type elemType = type.getElementType();
+  auto dstType = RankedTensorType::get(dstShape, elemType);
+  if (attr.isSplat()) return attr.reshape(dstType);
+  if (!elemType.isIntOrFloat() || elemType.getIntOrFloatBitWidth() % 8 != 0)
+    return {};
+  int64_t eb = elemType.getIntOrFloatBitWidth() / 8;
+  ArrayRef<int64_t> srcShape = type.getShape();
+  int64_t srcRank = srcShape.size(), dstRank = dstShape.size();
+  // The result dim each source dim is, and the source strides.
+  SmallVector<int64_t> srcDimOf(srcRank);
+  for (auto [i, e] : llvm::enumerate(srcMap.getResults()))
+    srcDimOf[i] = cast<AffineDimExpr>(e).getPosition();
+  SmallVector<int64_t> srcStride(srcRank, 1);
+  for (int64_t d = srcRank - 2; d >= 0; --d)
+    srcStride[d] = srcStride[d + 1] * srcShape[d + 1];
+  SmallVector<int64_t> dstStrideInSrc(dstRank, 0);
+  for (int64_t d = 0; d < srcRank; ++d) dstStrideInSrc[srcDimOf[d]] = srcStride[d];
+  ArrayRef<char> src = attr.getRawData();
+  int64_t n = dstType.getNumElements();
+  SmallVector<char> dst(n * eb);
+  SmallVector<int64_t> idx(dstRank, 0);
+  for (int64_t i = 0; i < n; ++i) {
+    int64_t from = 0;
+    for (int64_t d = 0; d < dstRank; ++d) from += idx[d] * dstStrideInSrc[d];
+    std::copy_n(src.begin() + from * eb, eb, dst.begin() + i * eb);
+    for (int64_t d = dstRank - 1; d >= 0; --d) {
+      if (++idx[d] < dstShape[d]) break;
+      idx[d] = 0;
+    }
+  }
+  return DenseElementsAttr::getFromRawBuffer(dstType, dst);
+}
+
+Value createRelayoutDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
+                             ArrayRef<int64_t> dstShape, AffineMap srcMap,
+                             IREE::HAL::DeviceAffinityAttr hostAffinity,
+                             int &counter) {
+  Location loc = v.getLoc();
+  auto srcType = cast<RankedTensorType>(v.getType());
+  Type elemType = srcType.getElementType();
+  auto dstType = RankedTensorType::get(dstShape, elemType);
+  auto inBinding = IREE::TensorExt::DispatchTensorType::get(
+      IREE::TensorExt::TensorAccess::ReadOnly, srcType);
+  auto outBinding = IREE::TensorExt::DispatchTensorType::get(
+      IREE::TensorExt::TensorAccess::WriteOnly, dstType);
+  std::string idx = std::to_string(counter++);
+
+  // Worker func: a copy generic over the result dims reading the input
+  // through `srcMap`.
+  auto funcOp = func::FuncOp::create(
+      loc, "relayout_dispatch_" + idx,
+      rewriter.getFunctionType({inBinding, outBinding}, {}));
+  funcOp.setPublic();
+  Block *entry = funcOp.addEntryBlock();
+  OpBuilder fb = OpBuilder::atBlockBegin(entry);
+  Value loaded = IREE::TensorExt::DispatchTensorLoadOp::create(
+      fb, loc, srcType, entry->getArgument(0),
+      /*sourceDynamicDims=*/ValueRange{});
+  Value empty = tensor::EmptyOp::create(fb, loc, dstShape, elemType);
+  unsigned rank = dstShape.size();
+  SmallVector<AffineMap> maps = {
+      srcMap, AffineMap::getMultiDimIdentityMap(rank, fb.getContext())};
+  auto copy = linalg::GenericOp::create(
+      fb, loc, TypeRange{dstType}, ValueRange{loaded}, ValueRange{empty}, maps,
+      SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
+      [](OpBuilder &b, Location l, ValueRange args) {
+        linalg::YieldOp::create(b, l, args[0]);
+      });
+  IREE::TensorExt::DispatchTensorStoreOp::create(
+      fb, loc, copy.getResult(0), entry->getArgument(1),
+      /*targetDynamicDims=*/ValueRange{});
+  func::ReturnOp::create(fb, loc);
+  IREE::Flow::ExecutableExportOp exportOp =
+      createExecutable(module, funcOp, "relayout_executable_" + idx);
+
+  auto dispatchOp = IREE::Flow::DispatchOp::create(
+      rewriter, loc, exportOp, /*workload=*/ValueRange{}, TypeRange{dstType},
+      /*result_dims=*/ValueRange{}, /*arguments=*/ValueRange{v},
+      /*argument_dims=*/ValueRange{}, /*tied_operands=*/ArrayAttr{});
+  dispatchOp->setAttr("stream.affinity", hostAffinity);
+  return dispatchOp.getResult(0);
 }
 
 Value createCropDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
