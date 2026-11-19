@@ -1118,3 +1118,58 @@ module {
     util.return %0 : tensor<?x3xf32>
   }
 }
+
+// -----
+
+// A matmul-like generic with both operands transposed, LHS [K, M] and RHS
+// [N, K], as IREE gives a 1x1 conv reading the graph's NCHW input: a host
+// dispatch relays the LHS out to [M, K] and the executable reads it through
+// (m, k). M, N and K are already tile multiples, so nothing is padded.
+
+// CHECK-DAG:   #[[$MK:.+]] = affine_map<(d0, d1, d2) -> (d0, d2)>
+// CHECK-DAG:   #[[$NK:.+]] = affine_map<(d0, d1, d2) -> (d1, d2)>
+// CHECK-DAG:   #[[$T:.+]] = affine_map<(d0, d1) -> (d1, d0)>
+// CHECK-LABEL: func.func @matmul_ta_tb
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<256x64xbf16>>
+// CHECK:         linalg.generic {indexing_maps = [#[[$MK]], #[[$NK]], #{{[a-z0-9]+}}]
+// CHECK-SAME:      ins(%{{.+}}, %{{.+}} : tensor<256x64xbf16>, tensor<128x64xbf16>)
+// CHECK-LABEL: func.func @relayout_dispatch_0
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x256xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<256x64xbf16>>
+// CHECK:         linalg.generic {indexing_maps = [#[[$T]], #{{[a-z0-9]+}}]
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[LHS:.+]] = flow.dispatch @relayout_executable_0::@relayout_dispatch_0(%arg0) {stream.affinity = #hal.device.affinity<@cpu>} : (tensor<64x256xbf16>) -> tensor<256x64xbf16>
+// CHECK:         flow.dispatch @dispatch_0::@matmul_ta_tb(%[[LHS]], %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<256x64xbf16>, tensor<128x64xbf16>) -> tensor<256x128xf32>
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @matmul_ta_tb workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @matmul_ta_tb(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x256xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<128x64xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<256x128xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [64, 256], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x256xbf16>> -> tensor<64x256xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [128, 64], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<128x64xbf16>> -> tensor<128x64xbf16>
+        %2 = tensor.empty() : tensor<256x128xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<256x128xf32>) -> tensor<256x128xf32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d2, d0)>, affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = ["parallel", "parallel", "reduction"]} ins(%0, %1 : tensor<64x256xbf16>, tensor<128x64xbf16>) outs(%3 : tensor<256x128xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %5 = arith.extf %in : bf16 to f32
+          %6 = arith.extf %in_0 : bf16 to f32
+          %7 = arith.mulf %5, %6 : f32
+          %8 = arith.addf %out, %7 : f32
+          linalg.yield %8 : f32
+        } -> tensor<256x128xf32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0], sizes = [256, 128], strides = [1, 1] : tensor<256x128xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<256x128xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<64x256xbf16>, %arg1: tensor<128x64xbf16>) -> tensor<256x128xf32> {
+    %0 = flow.dispatch @dispatch_0::@matmul_ta_tb(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<64x256xbf16>, tensor<128x64xbf16>) -> tensor<256x128xf32>
+    util.return %0 : tensor<256x128xf32>
+  }
+}

@@ -45,12 +45,11 @@ void growBinding(IRRewriter &rewriter, BlockArgument arg,
                  IREE::TensorExt::DispatchTensorLoadOp load,
                  ArrayRef<int64_t> newShape);
 
-/// For a `linalg.matmul` operand `map`, returns the operand-dim position that
-/// the given contraction loop dim (M=0, N=1, K=2 -- fixed by linalg.matmul's
-/// iterator order; transpose variants only permute the operand maps, not the
-/// loop order) occupies. Lets us read each operand's M/N/K extents from its own
-/// layout, so a transpose_b matmul (RHS = [N, K], as an ONNX Gemm lowers to) is
-/// handled, not just the plain RHS = [K, N] layout.
+/// For a matmul operand `map`, returns the operand-dim position that the given
+/// contraction loop dim (the M, N or K loop of `getMatmulLoops`) occupies.
+/// Lets us read each operand's M/N/K extents from its own layout, so a
+/// transpose_b matmul (RHS = [N, K], as an ONNX Gemm lowers to) is handled,
+/// not just the plain RHS = [K, N] layout.
 unsigned operandDimForLoop(AffineMap map, unsigned loopDim);
 
 /// Returns a device affinity pinned to a host (non-amd-aie) device global, or

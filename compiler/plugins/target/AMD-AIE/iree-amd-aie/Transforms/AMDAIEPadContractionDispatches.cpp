@@ -17,11 +17,13 @@
 // Runs right after `AMDAIEAssignDeviceAffinities`, when every `flow.dispatch`
 // already carries a `stream.affinity` and dispatch regions are outlined. This
 // pass assumes the amd-aie contraction dispatch is a plain matmul
-// (`empty -> fill(0) -> matmul -> store`), optionally with a unary elementwise
-// epilogue (ReLU, truncf) between the matmul and the store; a bias has been
-// folded into K by AMDAIEFoldBiasIntoContractionDispatches or split into its own
-// dispatch upstream. For such a dispatch pinned to an amd-aie device
-// whose M/K dims are not multiples of the target tiles, it:
+// (`empty -> fill(0) -> matmul -> store`, the matmul a `linalg.matmul` or a
+// matmul-like generic, see `getMatmulLoops`), optionally with a unary
+// elementwise epilogue (ReLU, truncf) between the matmul and the store; a bias
+// has been folded into K by AMDAIEFoldBiasIntoContractionDispatches or split
+// into its own dispatch upstream. A transposed LHS ([K, M]) is relaid out to
+// [M, K] first (see the comment at that step). For such a dispatch pinned to an
+// amd-aie device whose M/K dims are not multiples of the target tiles, it:
 //   * zero-pads the matmul operands to the padded shape *outside* the dispatch:
 //     a constant operand (a weight) at compile time into a new global, any
 //     other on the host by a pad dispatch, and
@@ -144,7 +146,8 @@ static std::optional<PaddingMultiples> getPaddingMultiples(
 /// intentionally not cached here -- they are read from each caller dispatch's
 /// operands so a shared executable can be handled per caller.
 struct MatmulInfo {
-  linalg::MatmulOp matmul;
+  linalg::LinalgOp matmul;  // a `getMatmulLoops` op
+  MatmulLoops loops;
   IREE::TensorExt::DispatchTensorLoadOp lhsLoad, rhsLoad;
   BlockArgument lhsArg, rhsArg;  // executable bindings feeding LHS/RHS
   linalg::FillOp fill;           // output init: matmul outs = fill(empty)
@@ -159,17 +162,20 @@ struct MatmulInfo {
 /// the output binding directly or through a unary elementwise epilogue with an
 /// `empty` init.
 static std::optional<MatmulInfo> getMatmulInfo(func::FuncOp func) {
-  SmallVector<linalg::MatmulOp> matmuls;
-  func.walk([&](linalg::MatmulOp op) { matmuls.push_back(op); });
+  SmallVector<std::pair<linalg::LinalgOp, MatmulLoops>> matmuls;
+  func.walk([&](linalg::LinalgOp op) {
+    if (FailureOr<MatmulLoops> l = getMatmulLoops(op); succeeded(l))
+      matmuls.push_back({op, *l});
+  });
   if (matmuls.size() != 1) return std::nullopt;
-  linalg::MatmulOp matmul = matmuls.front();
+  auto [matmul, loops] = matmuls.front();
   // Padding computes static padded shapes.
   if (!llvm::all_of(matmul->getOperandTypes(), [](Type t) {
         return cast<ShapedType>(t).hasStaticShape();
       }))
     return std::nullopt;
-  auto lhsLoad = getFullTensorLoad(matmul.getInputs()[0]);
-  auto rhsLoad = getFullTensorLoad(matmul.getInputs()[1]);
+  auto lhsLoad = getFullTensorLoad(matmul.getDpsInputs()[0]);
+  auto rhsLoad = getFullTensorLoad(matmul.getDpsInputs()[1]);
   if (!lhsLoad || !rhsLoad) return std::nullopt;
   auto lhsArg = dyn_cast<BlockArgument>(lhsLoad.getSource());
   auto rhsArg = dyn_cast<BlockArgument>(rhsLoad.getSource());
@@ -184,26 +190,26 @@ static std::optional<MatmulInfo> getMatmulInfo(func::FuncOp func) {
   if (stores.size() != 1) return std::nullopt;
   auto store = stores.front();
   linalg::GenericOp epilogue;
-  if (store.getValue() != matmul.getResult(0)) {
+  if (store.getValue() != matmul->getResult(0)) {
     epilogue = store.getValue().getDefiningOp<linalg::GenericOp>();
     if (!epilogue ||
-        !isUnaryElementwiseEpilogue(epilogue, matmul.getResult(0)) ||
-        !matmul.getResult(0).hasOneUse() ||
+        !isUnaryElementwiseEpilogue(epilogue, matmul->getResult(0)) ||
+        !matmul->getResult(0).hasOneUse() ||
         !epilogue.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>())
       return std::nullopt;
   }
   auto outArg = dyn_cast<BlockArgument>(store.getTarget());
   if (!outArg) return std::nullopt;
-  return MatmulInfo{matmul, lhsLoad, rhsLoad, lhsArg, rhsArg,
-                    fill,   empty,   store,   outArg, epilogue};
+  return MatmulInfo{matmul, loops,  lhsLoad, rhsLoad, lhsArg,   rhsArg,
+                    fill,   empty,  store,   outArg,  epilogue};
 }
 
 /// Grows the output init (`empty`+`fill`) and the matmul result to [mPad, nPad].
 static void growMatmulInit(IRRewriter &rewriter, MatmulInfo &info, int64_t mPad,
                            int64_t nPad) {
   Location loc = info.fill.getLoc();
-  Type elemType =
-      cast<RankedTensorType>(info.matmul.getResult(0).getType()).getElementType();
+  Type elemType = cast<RankedTensorType>(info.matmul->getResult(0).getType())
+                      .getElementType();
   rewriter.setInsertionPoint(info.empty);
   Value newEmpty = rewriter.create<tensor::EmptyOp>(
       loc, ArrayRef<int64_t>{mPad, nPad}, elemType);
@@ -212,7 +218,8 @@ static void growMatmulInit(IRRewriter &rewriter, MatmulInfo &info, int64_t mPad,
   auto newFill =
       rewriter.create<linalg::FillOp>(loc, ValueRange{cst}, ValueRange{newEmpty});
   info.matmul.setDpsInitOperand(0, newFill.getResult(0));
-  info.matmul.getResult(0).setType(RankedTensorType::get({mPad, nPad}, elemType));
+  info.matmul->getResult(0).setType(
+      RankedTensorType::get({mPad, nPad}, elemType));
   rewriter.eraseOp(info.fill);
   // The epilogue may share the `empty` as its init; it is grown after this.
   if (info.empty.use_empty()) rewriter.eraseOp(info.empty);
@@ -223,7 +230,7 @@ static void growMatmulInit(IRRewriter &rewriter, MatmulInfo &info, int64_t mPad,
 /// padded result.
 static void growOutputStore(IRRewriter &rewriter, MatmulInfo &info,
                             int64_t mPad, int64_t nPad) {
-  Value result = info.matmul.getResult(0);
+  Value result = info.matmul->getResult(0);
   if (linalg::GenericOp epilogue = info.epilogue) {
     auto empty = epilogue.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>();
     rewriter.setInsertionPoint(epilogue);
@@ -330,6 +337,9 @@ void AMDAIEPadContractionDispatchesPass::runOnOperation() {
   // Executables rewritten already (shared by multiple dispatches): rewrite the
   // executable once, but pad/crop each caller's operands/result.
   DenseSet<Operation *> paddedExecutables;
+  // Executables whose LHS binding was relaid out from [K, M] to [M, K]: each
+  // caller's LHS is relaid out the same way.
+  DenseSet<Operation *> relaidLhsExecutables;
   SmallVector<IREE::Util::GlobalOp> replacedGlobals;
 
   for (IREE::Flow::DispatchOp dispatch : dispatches) {
@@ -343,6 +353,55 @@ void AMDAIEPadContractionDispatchesPass::runOnOperation() {
 
     int64_t lhsArgNo = info->lhsArg.getArgNumber();
     int64_t rhsArgNo = info->rhsArg.getArgNumber();
+    MLIRContext *ctx = rewriter.getContext();
+    SmallVector<AffineMap> maps = info->matmul.getIndexingMapsArray();
+    MatmulLoops loops = info->loops;
+
+    // A transposed LHS ([K, M], as IREE gives a 1x1 conv reading the graph's
+    // NCHW input, its layout transpose folded into the matmul) becomes
+    // [M, K] first: the DMA moves 4-byte words and cannot transpose 2-byte
+    // LHS elements on their way to the cores, and the pack-peel lowering does
+    // not take a matmul with both operands transposed. The relayout runs at
+    // compile time for a constant LHS, else in a host dispatch, as the native
+    // conv's input gather does.
+    bool lhsTransposed = operandDimForLoop(maps[0], loops.k) <
+                         operandDimForLoop(maps[0], loops.m);
+    if (lhsTransposed || relaidLhsExecutables.contains(func.getOperation())) {
+      Value lhs = dispatch.getArguments()[lhsArgNo];
+      auto lhsType = cast<RankedTensorType>(lhs.getType());
+      SmallVector<int64_t> shape = {lhsType.getDimSize(1),
+                                    lhsType.getDimSize(0)};
+      if (lhsTransposed) {
+        growBinding(rewriter, info->lhsArg, info->lhsLoad, shape);
+        info->lhsLoad = getFullTensorLoad(info->matmul.getDpsInputs()[0]);
+        maps[0] = AffineMap::get(3, 0,
+                                 {getAffineDimExpr(loops.m, ctx),
+                                  getAffineDimExpr(loops.k, ctx)},
+                                 ctx);
+        info->matmul->setAttr("indexing_maps",
+                              rewriter.getAffineMapArrayAttr(maps));
+        SmallVector<Type> argTypes(llvm::map_range(
+            func.getArguments(), [](BlockArgument a) { return a.getType(); }));
+        func.setType(rewriter.getFunctionType(argTypes, /*results=*/{}));
+        relaidLhsExecutables.insert(func.getOperation());
+      }
+      rewriter.setInsertionPoint(dispatch);
+      AffineMap transpose = AffineMap::get(
+          2, 0, {getAffineDimExpr(1, ctx), getAffineDimExpr(0, ctx)}, ctx);
+      IREE::Util::GlobalOp global;
+      DenseElementsAttr attr = getConstantValue(lhs, &global);
+      DenseElementsAttr relaid =
+          attr ? relayoutConstant(attr, shape, transpose) : DenseElementsAttr();
+      Value newLhs =
+          relaid ? createReplacementConstant(
+                       rewriter, module, dispatch.getLoc(),
+                       "__relaid_constant_" + std::to_string(counter++),
+                       relaid, global, replacedGlobals)
+                 : createRelayoutDispatch(rewriter, module, lhs, shape,
+                                          transpose, hostAffinity, counter);
+      dispatch.getArgumentsMutable().slice(lhsArgNo, 1).assign(newLhs);
+      eraseDeadProducers(rewriter, lhs);
+    }
 
     // Read the logical M/N/K from this caller's operands (robust to a shared
     // executable whose bindings a previous caller already padded). Locate each
@@ -353,16 +412,15 @@ void AMDAIEPadContractionDispatchesPass::runOnOperation() {
         cast<RankedTensorType>(dispatch.getArguments()[lhsArgNo].getType());
     auto rhsType =
         cast<RankedTensorType>(dispatch.getArguments()[rhsArgNo].getType());
-    SmallVector<AffineMap> maps = info->matmul.getIndexingMapsArray();
-    unsigned lhsMPos = operandDimForLoop(maps[0], /*M=*/0);
-    unsigned lhsKPos = operandDimForLoop(maps[0], /*K=*/2);
-    unsigned rhsNPos = operandDimForLoop(maps[1], /*N=*/1);
-    unsigned rhsKPos = operandDimForLoop(maps[1], /*K=*/2);
+    unsigned lhsMPos = operandDimForLoop(maps[0], loops.m);
+    unsigned lhsKPos = operandDimForLoop(maps[0], loops.k);
+    unsigned rhsNPos = operandDimForLoop(maps[1], loops.n);
+    unsigned rhsKPos = operandDimForLoop(maps[1], loops.k);
     int64_t m = lhsType.getShape()[lhsMPos];
     int64_t k = lhsType.getShape()[lhsKPos];
     int64_t n = rhsType.getShape()[rhsNPos];
     Type outElemType =
-        cast<RankedTensorType>(info->matmul.getResult(0).getType())
+        cast<RankedTensorType>(info->matmul->getResult(0).getType())
             .getElementType();
 
     std::optional<PaddingMultiples> mult = getPaddingMultiples(
