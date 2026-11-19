@@ -338,6 +338,17 @@ static mlir::AffineExpr getAffineMapDim(ArrayAttr indexingMaps,
   return affineMap.getResult(nResults - 2 + mnkIndex);
 }
 
+/// Whether the two inputs and the init of a matmul-like op are each at least
+/// 2-D, so `getAffineMapDim` can read their innermost two dims. A vector-
+/// matrix product IREE folded to 1-D operands (a conv whose window covers its
+/// whole input, all unit dims dropped) is not a matmul here.
+static bool hasMatrixOperands(ArrayAttr indexingMaps) {
+  return indexingMaps.size() == 3 &&
+         llvm::all_of(indexingMaps, [](Attribute a) {
+           return cast<AffineMapAttr>(a).getValue().getNumResults() >= 2;
+         });
+}
+
 /// Returns the BlockArgument that leads to `val`, if any. Traverses optional
 /// ext* ops.
 BlockArgument getBlockArgumentWithOptionalExtOps(Value val) {
@@ -464,6 +475,7 @@ bool isMatmul(linalg::LinalgOp linalgOp) {
   // Step 2. Check the innermost 3 dimensions 'parallel, parallel, reduction'
   //         map exactly to a matmul.
   ArrayAttr maps = linalgOp.getIndexingMaps();
+  if (!hasMatrixOperands(maps)) return false;
   uint32_t A = 0, B = 1, C = 2;
   bool isMatmul =
       getAffineMapDim(maps, A, 0) == getAffineMapDim(maps, C, 0) &&  // M
@@ -493,6 +505,7 @@ bool isMatmulTransposeA(linalg::LinalgOp linalgOp) {
   // Step 2. Check the innermost 3 dimensions 'parallel, parallel, reduction'
   //         map exactly to a matmul_transpose_a.
   ArrayAttr maps = linalgOp.getIndexingMaps();
+  if (!hasMatrixOperands(maps)) return false;
   uint32_t A = 0, B = 1, C = 2;
   bool isATransposed =
       getAffineMapDim(maps, A, 1) == getAffineMapDim(maps, C, 0) &&  // M
@@ -522,6 +535,7 @@ bool isMatmulTransposeB(linalg::LinalgOp linalgOp) {
   // Step 2. Check the innermost 3 dimensions 'parallel, parallel, reduction'
   //         map exactly to a matmul_transpose_a.
   ArrayAttr maps = linalgOp.getIndexingMaps();
+  if (!hasMatrixOperands(maps)) return false;
   uint32_t A = 0, B = 1, C = 2;
   bool isBTransposed =
       getAffineMapDim(maps, A, 0) == getAffineMapDim(maps, C, 0) &&  // M
