@@ -4,41 +4,53 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Folds the constant bias of an NPU contraction dispatch into its reduction
-// dim, so the dispatch keeps two inputs: y = x . W + b = [x, 1] . [W; b]. The
-// amd-aie backend has no DMA channel for a third input, so a matmul + bias +
-// ReLU dispatch fails without it.
+// Folds the bias of an NPU contraction dispatch into its reduction dim, so
+// the dispatch keeps two inputs: y = x . W + b = [x, 1] . [W; b]. The amd-aie
+// backend has no DMA channel for a third input, so a matmul + bias + ReLU
+// dispatch fails without it.
 //
-// Matches a bias holding one value per output column in either of two forms:
+// The matmul is a `linalg.matmul` or a matmul-like generic (`getMatmulLoops`,
+// as IREE gives a 1x1 conv), with either operand transposed. Matches a bias
+// holding one value per output column in either of two forms:
 //   * post-add, `fill(0) -> matmul -> generic(addf(mm, bias), ...)`, as an
-//     ONNX Gemm (FC layer) lowers to once the bias add is fused into the
-//     contraction dispatch: the bias binding and its `addf` leave the
-//     executable, and a consumer left with nothing to do is removed;
+//     ONNX Gemm (FC layer) or a 1x1 conv lowers to once the bias add is fused
+//     into the contraction dispatch: the bias binding (or, when IREE inlined a
+//     small bias into the executable, its `arith.constant`) and its `addf`
+//     leave the executable, and a consumer left with nothing to do is
+//     removed;
 //   * accumulator, `matmul outs(bias broadcast)`, as an im2col convolution
 //     lowers to: the accumulator is a host dispatch broadcasting a constant
 //     [N] bias over M (or a global a `util.initializer` sets to one, where
 //     const-eval hoisted it); the accumulator binding leaves the executable and
 //     the matmul starts from `fill(0)`.
 // The rewrite grows K by one: the LHS gets a ones column at K index k (a host
-// pad dispatch with 1 as the pad value) and the constant weight gets the bias
-// as its K row k (a new global, the bias rounded to the weight element type).
+// pad dispatch with 1 as the pad value) and the weight gets the bias as its K
+// row k, the bias rounded to the weight element type: at compile time (a new
+// global) when the weight and the bias are constants, else by host dispatches
+// at run time (a weight read from a parameter archive or a graph input).
 // Runs right before AMDAIEPadContractionDispatches, which then pads K+1 like
 // any other K.
 //
-// A matched dispatch the fold cannot rewrite (a bias or weight that is not a
-// compile-time constant, an executable with several callers) is an error: the
-// backend would fail on its third input later with a less clear message.
+// A matched dispatch the fold cannot rewrite (an accumulator that is not a
+// broadcast constant bias, an executable with several callers) is an error:
+// the backend would fail on its third input later with a less clear message.
 //
 // With the native conv tile pipeline enabled (`native_conv` in the target
 // config), a conv dispatch with its bias add fused, `fill(0) -> conv ->
 // generic(addf(conv, bias), ...)`, is folded the same way along its input
 // channels: the input gets ones channels after its IC channels (a host pad
 // dispatch with 1 as the pad value, IC + 1 rounded up to a multiple of 8), and
-// the constant filter gets the bias at input channel IC of its center tap and
-// zeros in the other new channels. The bias is a binding or, when IREE inlined
-// a small one into the executable, an `arith.constant`. The conv's results may
-// be tied to an operand other than its input, filter and bias (a conv writing
-// into the next layer's padded input).
+// the filter gets the bias at input channel IC of its center tap and zeros in
+// the other new channels, at compile time or at run time as above. The bias
+// is a binding or, when IREE inlined a small one into the executable, an
+// `arith.constant`, one value per output channel or, for a conv with one
+// output channel, a single value (a rank-0 tensor); a bias equal for every
+// output channel may also come as
+// the conv's fill value, `fill(c) -> conv` (IREE folds the bias add of a
+// one-output-channel conv into the fill), which then becomes `fill(0)`. The conv's results may be tied to an operand other than
+// its input, filter and bias (a conv writing into the next layer's padded
+// input). AMDAIENormalizeConvDispatches runs first, so the conv is in the
+// pipeline's form (`getConvDims`).
 
 #include "iree-amd-aie/Transforms/AMDAIEDispatchRewriteUtils.h"
 #include "iree-amd-aie/Transforms/KernelDispatch.h"
@@ -65,29 +77,40 @@ namespace mlir::iree_compiler::AMDAIE {
 
 namespace {
 
-/// A bias in a dispatch executable, loaded from its own binding: added to the
-/// matmul value by an elementwise consumer (post-add), or the matmul's
-/// accumulator (`consumer` null).
+/// A bias in a dispatch executable: added to the matmul value by an
+/// elementwise consumer (post-add), loaded from its own binding or, when IREE
+/// inlined a small one into the executable, an `arith.constant` (`inlineBias`,
+/// `biasLoad` and `biasArg` null); or the matmul's accumulator, loaded from its
+/// own binding (`consumer` null).
 struct BiasFoldInfo {
-  linalg::MatmulOp matmul;
+  linalg::LinalgOp matmul;
+  MatmulLoops loops;
   IREE::TensorExt::DispatchTensorLoadOp lhsLoad, rhsLoad, biasLoad;
   BlockArgument lhsArg, rhsArg, biasArg;
   linalg::GenericOp consumer;
   arith::AddFOp biasAdd;
   unsigned mmInput;  // the consumer input the matmul result feeds
+  arith::ConstantOp inlineBias;
 };
 
-/// Returns the single `linalg.matmul` of `func` with LHS and RHS from
-/// full-tensor loads of bindings, or null.
-static linalg::MatmulOp getBindingMatmul(func::FuncOp func) {
-  SmallVector<linalg::MatmulOp> matmuls;
-  func.walk([&](linalg::MatmulOp op) { matmuls.push_back(op); });
+/// Returns the single 2-D matmul (`getMatmulLoops`: a `linalg.matmul` or a
+/// matmul-like generic, as IREE gives a 1x1 conv) of `func` with LHS and RHS
+/// from full-tensor loads of bindings, and sets `loops` to its loops. Null
+/// otherwise.
+static linalg::LinalgOp getBindingMatmul(func::FuncOp func,
+                                         MatmulLoops &loops) {
+  SmallVector<std::pair<linalg::LinalgOp, MatmulLoops>> matmuls;
+  func.walk([&](linalg::LinalgOp op) {
+    if (FailureOr<MatmulLoops> l = getMatmulLoops(op); succeeded(l))
+      matmuls.push_back({op, *l});
+  });
   if (matmuls.size() != 1) return {};
-  linalg::MatmulOp matmul = matmuls.front();
-  for (Value input : matmul.getInputs()) {
+  linalg::LinalgOp matmul = matmuls.front().first;
+  for (Value input : matmul.getDpsInputs()) {
     auto load = getFullTensorLoad(input);
     if (!load || !isa<BlockArgument>(load.getSource())) return {};
   }
+  loops = matmuls.front().second;
   return matmul;
 }
 
@@ -105,17 +128,18 @@ static bool isPerColumnMap(AffineMap map, int64_t m) {
 }
 
 static std::optional<BiasFoldInfo> getPostAddBiasInfo(func::FuncOp func) {
-  linalg::MatmulOp matmul = getBindingMatmul(func);
+  MatmulLoops loops;
+  linalg::LinalgOp matmul = getBindingMatmul(func, loops);
   if (!matmul) return std::nullopt;
   auto fill = matmul.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
   if (!fill || !matchPattern(fill.getInputs()[0], m_AnyZeroFloat()))
     return std::nullopt;
-  auto lhsLoad = getFullTensorLoad(matmul.getInputs()[0]);
-  auto rhsLoad = getFullTensorLoad(matmul.getInputs()[1]);
+  auto lhsLoad = getFullTensorLoad(matmul.getDpsInputs()[0]);
+  auto rhsLoad = getFullTensorLoad(matmul.getDpsInputs()[1]);
   auto lhsArg = cast<BlockArgument>(lhsLoad.getSource());
   auto rhsArg = cast<BlockArgument>(rhsLoad.getSource());
 
-  Value mmResult = matmul.getResult(0);
+  Value mmResult = matmul->getResult(0);
   if (!mmResult.hasOneUse()) return std::nullopt;
   auto consumer = dyn_cast<linalg::GenericOp>(*mmResult.getUsers().begin());
   if (!consumer || !isElementwise(consumer) ||
@@ -125,10 +149,16 @@ static std::optional<BiasFoldInfo> getPostAddBiasInfo(func::FuncOp func) {
   // The matmul value is an input of the consumer, not its init.
   if (consumer.getDpsInputs()[mmInput] != mmResult) return std::nullopt;
   OpOperand *biasOperand = consumer.getDpsInputOperand(1 - mmInput);
-  auto biasLoad = getFullTensorLoad(biasOperand->get());
-  if (!biasLoad) return std::nullopt;
-  auto biasArg = dyn_cast<BlockArgument>(biasLoad.getSource());
-  if (!biasArg) return std::nullopt;
+  IREE::TensorExt::DispatchTensorLoadOp biasLoad;
+  BlockArgument biasArg;
+  arith::ConstantOp inlineBias;
+  if ((biasLoad = getFullTensorLoad(biasOperand->get()))) {
+    biasArg = dyn_cast<BlockArgument>(biasLoad.getSource());
+    if (!biasArg) return std::nullopt;
+  } else if (!(inlineBias =
+                   biasOperand->get().getDefiningOp<arith::ConstantOp>())) {
+    return std::nullopt;
+  }
   int64_t m = cast<RankedTensorType>(mmResult.getType()).getDimSize(0);
   if (!consumer.getMatchingIndexingMap(consumer.getDpsInputOperand(mmInput))
            .isIdentity() ||
@@ -143,21 +173,24 @@ static std::optional<BiasFoldInfo> getPostAddBiasInfo(func::FuncOp func) {
   auto biasAdd = dyn_cast<arith::AddFOp>(*mmValue.getUsers().begin());
   if (!biasAdd || *biasValue.getUsers().begin() != biasAdd.getOperation())
     return std::nullopt;
-  return BiasFoldInfo{matmul, lhsLoad, rhsLoad,  biasLoad, lhsArg,
-                      rhsArg, biasArg, consumer, biasAdd,  mmInput};
+  return BiasFoldInfo{matmul,  loops,    lhsLoad, rhsLoad, biasLoad,
+                      lhsArg,  rhsArg,   biasArg, consumer, biasAdd,
+                      mmInput, inlineBias};
 }
 
 /// An accumulator bias: the matmul's init is loaded from its own binding.
 static std::optional<BiasFoldInfo> getAccumulatorBiasInfo(func::FuncOp func) {
-  linalg::MatmulOp matmul = getBindingMatmul(func);
+  MatmulLoops loops;
+  linalg::LinalgOp matmul = getBindingMatmul(func, loops);
   if (!matmul) return std::nullopt;
   auto accLoad = getFullTensorLoad(matmul.getDpsInits()[0]);
   if (!accLoad) return std::nullopt;
   auto accArg = dyn_cast<BlockArgument>(accLoad.getSource());
   if (!accArg) return std::nullopt;
-  auto lhsLoad = getFullTensorLoad(matmul.getInputs()[0]);
-  auto rhsLoad = getFullTensorLoad(matmul.getInputs()[1]);
+  auto lhsLoad = getFullTensorLoad(matmul.getDpsInputs()[0]);
+  auto rhsLoad = getFullTensorLoad(matmul.getDpsInputs()[1]);
   return BiasFoldInfo{matmul,
+                      loops,
                       lhsLoad,
                       rhsLoad,
                       accLoad,
@@ -281,15 +314,124 @@ static DenseElementsAttr appendBiasRow(DenseElementsAttr weight,
       RankedTensorType::get(shape, floatType), dst);
 }
 
+/// Creates a host dispatch (`bias_executable_<i>`) writing bias `bias` (a 1-D
+/// float tensor) as a `blockType` tensor: the bias along dim `nDim`, every
+/// other dim of size 1, each value converted to the block's element type
+/// (rounded to nearest even when narrowed, as `getConvertedBiasBytes` does).
+static Value createBiasBlockDispatch(IRRewriter &rewriter, ModuleOp module,
+                                     Value bias, RankedTensorType blockType,
+                                     unsigned nDim,
+                                     IREE::HAL::DeviceAffinityAttr hostAffinity,
+                                     int &counter) {
+  Location loc = bias.getLoc();
+  MLIRContext *ctx = rewriter.getContext();
+  auto biasType = cast<RankedTensorType>(bias.getType());
+  auto srcElem = cast<FloatType>(biasType.getElementType());
+  auto dstElem = cast<FloatType>(blockType.getElementType());
+  auto inBinding = IREE::TensorExt::DispatchTensorType::get(
+      IREE::TensorExt::TensorAccess::ReadOnly, biasType);
+  auto outBinding = IREE::TensorExt::DispatchTensorType::get(
+      IREE::TensorExt::TensorAccess::WriteOnly, blockType);
+  std::string idx = std::to_string(counter++);
+
+  auto funcOp = func::FuncOp::create(
+      loc, "bias_dispatch_" + idx,
+      rewriter.getFunctionType({inBinding, outBinding}, {}));
+  funcOp.setPublic();
+  Block *entry = funcOp.addEntryBlock();
+  OpBuilder fb = OpBuilder::atBlockBegin(entry);
+  Value loaded = IREE::TensorExt::DispatchTensorLoadOp::create(
+      fb, loc, biasType, entry->getArgument(0),
+      /*sourceDynamicDims=*/ValueRange{});
+  Value empty =
+      tensor::EmptyOp::create(fb, loc, blockType.getShape(), dstElem);
+  unsigned rank = blockType.getRank();
+  SmallVector<AffineMap> maps = {
+      AffineMap::get(rank, 0, {getAffineDimExpr(nDim, ctx)}, ctx),
+      AffineMap::getMultiDimIdentityMap(rank, ctx)};
+  auto block = linalg::GenericOp::create(
+      fb, loc, TypeRange{blockType}, ValueRange{loaded}, ValueRange{empty},
+      maps, SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel),
+      [&](OpBuilder &b, Location l, ValueRange args) {
+        Value v = args[0];
+        if (dstElem.getWidth() < srcElem.getWidth())
+          v = arith::TruncFOp::create(b, l, dstElem, v);
+        else if (dstElem.getWidth() > srcElem.getWidth())
+          v = arith::ExtFOp::create(b, l, dstElem, v);
+        linalg::YieldOp::create(b, l, v);
+      });
+  IREE::TensorExt::DispatchTensorStoreOp::create(
+      fb, loc, block.getResult(0), entry->getArgument(1),
+      /*targetDynamicDims=*/ValueRange{});
+  func::ReturnOp::create(fb, loc);
+  IREE::Flow::ExecutableExportOp exportOp =
+      createExecutable(module, funcOp, "bias_executable_" + idx);
+  auto dispatchOp = IREE::Flow::DispatchOp::create(
+      rewriter, loc, exportOp, /*workload=*/ValueRange{}, TypeRange{blockType},
+      /*result_dims=*/ValueRange{}, /*arguments=*/ValueRange{bias},
+      /*argument_dims=*/ValueRange{}, /*tied_operands=*/ArrayAttr{});
+  dispatchOp->setAttr("stream.affinity", hostAffinity);
+  return dispatchOp.getResult(0);
+}
+
+/// The run-time form of `appendBiasRow` and `appendBiasChannel`, for a weight
+/// or a bias that is not a compile-time constant: returns `weight` with its
+/// reduction dim `kDim` grown to `newK` (zeros), and the bias (1-D, one value
+/// per index of `nDim`) written along `nDim` at `offsets` (one per weight dim:
+/// the old K for `kDim`, 0 for `nDim`, the center tap for a conv's window
+/// dims), by host dispatches: a zero pad, the bias converted to the weight
+/// element type, and its copy into the pad.
+static Value appendBiasAtRunTime(IRRewriter &rewriter, ModuleOp module,
+                                 Value weight, Value bias, unsigned kDim,
+                                 unsigned nDim, int64_t newK,
+                                 ArrayRef<int64_t> offsets,
+                                 IREE::HAL::DeviceAffinityAttr hostAffinity,
+                                 int &counter) {
+  auto weightType = cast<RankedTensorType>(weight.getType());
+  SmallVector<int64_t> shape(weightType.getShape());
+  shape[kDim] = newK;
+  Value padded = createPaddingDispatch(rewriter, module, weight, shape,
+                                       hostAffinity, counter);
+  SmallVector<int64_t> blockShape(shape.size(), 1);
+  blockShape[nDim] = shape[nDim];
+  Value block = createBiasBlockDispatch(
+      rewriter, module, bias,
+      RankedTensorType::get(blockShape, weightType.getElementType()), nDim,
+      hostAffinity, counter);
+  return createInsertDispatch(rewriter, module, block, padded, offsets,
+                              hostAffinity, counter);
+}
+
+/// Returns the 1-D bias of a fold as a Flow value: `biasAttr` as a constant
+/// when it is known, else `biasOperand` (a [N] or [1, N] dispatch operand)
+/// reshaped to [N].
+static Value getBiasValue(IRRewriter &rewriter, Location loc,
+                          DenseElementsAttr biasAttr, Value biasOperand) {
+  if (biasAttr) {
+    auto type = cast<ShapedType>(biasAttr.getType());
+    auto flat = RankedTensorType::get({type.getNumElements()},
+                                      type.getElementType());
+    return arith::ConstantOp::create(rewriter, loc, biasAttr.reshape(flat));
+  }
+  auto type = cast<RankedTensorType>(biasOperand.getType());
+  if (type.getRank() == 1) return biasOperand;
+  auto flat =
+      RankedTensorType::get({type.getNumElements()}, type.getElementType());
+  return IREE::Flow::TensorReshapeOp::create(rewriter, loc, flat, biasOperand,
+                                             /*source_dims=*/ValueRange{},
+                                             /*result_dims=*/ValueRange{});
+}
+
 /// Rebuilds the bias consumer without the bias: the matmul value is its only
 /// input and the bias `addf` is dropped (its uses read the matmul value). The
 /// init keeps its map, so a consumer that also transposes the result still
 /// does. A consumer that then only yields the matmul value through an identity
-/// init map is removed. Erases the bias load and binding.
+/// init map is removed. Erases the bias load and binding, or the inline bias
+/// constant.
 static void removeBias(IRRewriter &rewriter, BiasFoldInfo &info,
                        func::FuncOp func) {
   linalg::GenericOp oldConsumer = info.consumer;
-  Value mmResult = info.matmul.getResult(0);
+  Value mmResult = info.matmul->getResult(0);
   Location loc = oldConsumer.getLoc();
   Block &oldBody = oldConsumer.getRegion().front();
   BlockArgument oldInit = oldBody.getArgument(2);
@@ -320,8 +462,12 @@ static void removeBias(IRRewriter &rewriter, BiasFoldInfo &info,
       newConsumer.getResult(0).getType() == mmResult.getType())
     rewriter.replaceOp(newConsumer, mmResult);
 
-  rewriter.eraseOp(info.biasLoad);
-  (void)func.eraseArgument(info.biasArg.getArgNumber());
+  if (info.biasLoad) {
+    rewriter.eraseOp(info.biasLoad);
+    (void)func.eraseArgument(info.biasArg.getArgNumber());
+  } else if (info.inlineBias->use_empty()) {
+    rewriter.eraseOp(info.inlineBias);
+  }
 }
 
 /// Starts the matmul from `fill(0)` instead of its accumulator binding, and
@@ -345,7 +491,10 @@ static void replaceAccumulatorWithZeroFill(IRRewriter &rewriter,
 
 /// A conv's bias in post-add form: `fill(0) -> conv -> generic(addf(conv,
 /// bias), ...)`, the bias one value per output channel (the conv's last output
-/// dim), from its own binding or an inline constant.
+/// dim), from its own binding or an inline constant. Or in fill form,
+/// `fill(c) -> conv` with a constant c != 0 (`fillBias`; no consumer): the
+/// same bias c for every output channel, as IREE folds the bias add of a conv
+/// with one output channel into its fill.
 struct ConvBiasFoldInfo {
   linalg::LinalgOp conv;
   ConvDims dims;
@@ -355,6 +504,11 @@ struct ConvBiasFoldInfo {
   linalg::GenericOp consumer;
   arith::AddFOp biasAdd;
   unsigned convInput;  // the consumer input the conv result feeds
+  linalg::FillOp fillBias;
+  /// The bias is one value read through constant indices (a rank-0 tensor
+  /// through `()`, as a conv with one output channel gets it), the same for
+  /// every output channel.
+  bool scalarBias = false;
 };
 
 static std::optional<ConvBiasFoldInfo> getConvBiasInfo(func::FuncOp func) {
@@ -371,8 +525,17 @@ static std::optional<ConvBiasFoldInfo> getConvBiasInfo(func::FuncOp func) {
   auto filterArg = dyn_cast<BlockArgument>(filterLoad.getSource());
   if (!inArg || !filterArg) return std::nullopt;
   auto fill = conv.getDpsInitOperand(0)->get().getDefiningOp<linalg::FillOp>();
-  if (!fill || !matchPattern(fill.getInputs()[0], m_AnyZeroFloat()))
-    return std::nullopt;
+  if (!fill) return std::nullopt;
+  if (!matchPattern(fill.getInputs()[0], m_AnyZeroFloat())) {
+    FloatAttr c;
+    if (!fill->hasOneUse() || !matchPattern(fill.getInputs()[0], m_Constant(&c)))
+      return std::nullopt;
+    ConvBiasFoldInfo info{conv, *getConvDims(conv), inLoad, filterLoad, {},
+                          inArg, filterArg,          {},     {},         {},
+                          {},   0};
+    info.fillBias = fill;
+    return info;
+  }
 
   Value convResult = conv->getResult(0);
   if (!convResult.hasOneUse()) return std::nullopt;
@@ -388,9 +551,16 @@ static std::optional<ConvBiasFoldInfo> getConvBiasInfo(func::FuncOp func) {
   unsigned rank = consumer.getNumLoops();
   AffineMap perChannel =
       AffineMap::get(rank, 0, {getAffineDimExpr(rank - 1, ctx)}, ctx);
+  AffineMap biasMap = consumer.getMatchingIndexingMap(biasOperand);
+  auto biasType = dyn_cast<ShapedType>(biasOperand->get().getType());
+  bool scalarBias =
+      biasType && biasType.hasStaticShape() &&
+      biasType.getNumElements() == 1 &&
+      llvm::all_of(biasMap.getResults(),
+                   [](AffineExpr e) { return isa<AffineConstantExpr>(e); });
   if (!consumer.getMatchingIndexingMap(consumer.getDpsInputOperand(convInput))
            .isIdentity() ||
-      consumer.getMatchingIndexingMap(biasOperand) != perChannel)
+      (biasMap != perChannel && !scalarBias))
     return std::nullopt;
 
   // The conv value and the bias are each read by one `addf` of the two.
@@ -405,6 +575,7 @@ static std::optional<ConvBiasFoldInfo> getConvBiasInfo(func::FuncOp func) {
   ConvBiasFoldInfo info{conv,    *getConvDims(conv), inLoad,   filterLoad,
                         {},      inArg,              filterArg, {},
                         {},      consumer,           biasAdd,   convInput};
+  info.scalarBias = scalarBias;
   Value bias = biasOperand->get();
   if (auto biasLoad = getFullTensorLoad(bias)) {
     info.biasLoad = biasLoad;
@@ -480,6 +651,15 @@ static DenseElementsAttr appendBiasChannel(DenseElementsAttr filter,
 /// inline bias constant.
 static void removeConvBias(IRRewriter &rewriter, ConvBiasFoldInfo &info,
                            func::FuncOp func) {
+  if (linalg::FillOp fill = info.fillBias) {
+    // Fill form: the conv starts from zero.
+    rewriter.setInsertionPoint(fill);
+    Value zero = arith::ConstantOp::create(
+        rewriter, fill.getLoc(),
+        rewriter.getZeroAttr(fill.getInputs()[0].getType()));
+    rewriter.modifyOpInPlace(fill, [&] { fill->setOperand(0, zero); });
+    return;
+  }
   linalg::GenericOp oldConsumer = info.consumer;
   Value convResult = info.conv->getResult(0);
   Location loc = oldConsumer.getLoc();
@@ -580,29 +760,57 @@ static LogicalResult foldConvBias(
   auto filterType = cast<RankedTensorType>(filter.getType());
   if (!inElemType || !isa<FloatType>(filterType.getElementType()))
     return fail("the conv operands are not floats");
+  // A constant filter and bias fold at compile time; otherwise host dispatches
+  // append the bias channel at run time.
   IREE::Util::GlobalOp filterGlobal;
   DenseElementsAttr filterAttr = getConstantValue(filter, &filterGlobal);
-  if (!filterAttr) return fail("the filter is not a constant");
   Value biasOperand = biasArgNo ? dispatch.getArguments()[*biasArgNo] : Value();
-  DenseElementsAttr biasAttr =
-      biasArgNo ? getConstantValue(biasOperand, nullptr)
-                : getConstantValue(info.inlineBias.getResult(), nullptr);
-  if (!biasAttr || !isa<FloatType>(biasAttr.getElementType()))
-    return fail("the bias is not a float constant");
+  DenseElementsAttr biasAttr;
+  if (info.fillBias) {
+    FloatAttr c;
+    (void)matchPattern(info.fillBias.getInputs()[0], m_Constant(&c));
+    int64_t oc = info.conv.getStaticLoopRanges()[info.dims.oc];
+    biasAttr = DenseElementsAttr::get(RankedTensorType::get({oc}, c.getType()),
+                                      ArrayRef<Attribute>{c});
+  } else {
+    biasAttr = biasArgNo
+                   ? getConstantValue(biasOperand, nullptr)
+                   : getConstantValue(info.inlineBias.getResult(), nullptr);
+  }
+  if (info.scalarBias) {
+    // One value for every output channel: a constant becomes OC copies; a
+    // run-time one is reshaped to [1], which only covers a single channel.
+    int64_t oc = info.conv.getStaticLoopRanges()[info.dims.oc];
+    if (biasAttr)
+      biasAttr = DenseElementsAttr::get(
+          RankedTensorType::get({oc}, biasAttr.getElementType()),
+          biasAttr.getValues<Attribute>()[0]);
+    else if (oc != 1)
+      return fail("its run-time bias is one value for several output channels");
+  }
+  if (biasAttr ? !isa<FloatType>(biasAttr.getElementType())
+               : !biasOperand ||
+                     !isa<FloatType>(getElementTypeOrSelf(biasOperand.getType())))
+    return fail("the bias is not a float");
 
   // The input channels are the last input dim.
   int64_t ic = inType.getShape().back();
   int64_t newIC = llvm::alignTo(ic + 1, 8);
-  DenseElementsAttr foldedAttr = appendBiasChannel(
-      filterAttr, biasAttr, info.dims.filterOcFirst, newIC);
-  if (!foldedAttr) return fail("the filter is not a dense float constant");
+  DenseElementsAttr foldedAttr =
+      filterAttr && biasAttr
+          ? appendBiasChannel(filterAttr, biasAttr, info.dims.filterOcFirst,
+                              newIC)
+          : DenseElementsAttr();
   SmallVector<int64_t> inShape(inType.getShape());
   inShape.back() = newIC;
-  auto foldedType = cast<RankedTensorType>(foldedAttr.getType());
+  // [OC, KH, KW, IC] or [KH, KW, IC, OC]: the input channels grow.
+  unsigned icDim = info.dims.filterOcFirst ? 3 : 2;
+  SmallVector<int64_t> foldedShape(filterType.getShape());
+  foldedShape[icDim] = newIC;
 
   // Executable: IC grown on the input and the filter, no bias.
   growBinding(rewriter, info.inArg, info.inLoad, inShape);
-  growBinding(rewriter, info.filterArg, info.filterLoad, foldedType.getShape());
+  growBinding(rewriter, info.filterArg, info.filterLoad, foldedShape);
   removeConvBias(rewriter, info, func);
   SmallVector<Type> argTypes(llvm::map_range(
       func.getArguments(), [](BlockArgument a) { return a.getType(); }));
@@ -613,10 +821,25 @@ static LogicalResult foldConvBias(
   Value inFolded =
       createPaddingDispatch(rewriter, module, in, inShape, hostAffinity,
                             counter, rewriter.getFloatAttr(inElemType, 1.0));
-  Value filterFolded = createReplacementConstant(
-      rewriter, module, dispatch.getLoc(),
-      "__bias_folded_weight_" + std::to_string(counter++), foldedAttr,
-      filterGlobal, replacedGlobals);
+  Value filterFolded;
+  if (foldedAttr) {
+    filterFolded = createReplacementConstant(
+        rewriter, module, dispatch.getLoc(),
+        "__bias_folded_weight_" + std::to_string(counter++), foldedAttr,
+        filterGlobal, replacedGlobals);
+  } else {
+    // The bias goes to input channel IC of the center tap.
+    ArrayRef<int64_t> fs = filterType.getShape();
+    bool ocFirst = info.dims.filterOcFirst;
+    int64_t kh = ocFirst ? fs[1] : fs[0], kw = ocFirst ? fs[2] : fs[1];
+    SmallVector<int64_t> offsets =
+        ocFirst ? SmallVector<int64_t>{0, kh / 2, kw / 2, ic}
+                : SmallVector<int64_t>{kh / 2, kw / 2, ic, 0};
+    filterFolded = appendBiasAtRunTime(
+        rewriter, module, filter,
+        getBiasValue(rewriter, dispatch.getLoc(), biasAttr, biasOperand),
+        icDim, ocFirst ? 0 : 3, newIC, offsets, hostAffinity, counter);
+  }
   dispatch.getArgumentsMutable().slice(inArgNo, 1).assign(inFolded);
   dispatch.getArgumentsMutable().slice(filterArgNo, 1).assign(filterFolded);
   if (biasArgNo) {
@@ -700,7 +923,7 @@ void AMDAIEFoldBiasIntoContractionDispatchesPass::runOnOperation() {
     };
     if (!onlyFeedsOneOp(info->lhsArg, info->lhsLoad) ||
         !onlyFeedsOneOp(info->rhsArg, info->rhsLoad) ||
-        !onlyFeedsOneOp(info->biasArg, info->biasLoad))
+        (info->biasLoad && !onlyFeedsOneOp(info->biasArg, info->biasLoad)))
       return fail(
           "its LHS, weight or bias is also read by another op of the "
           "dispatch");
@@ -720,7 +943,8 @@ void AMDAIEFoldBiasIntoContractionDispatchesPass::runOnOperation() {
       return fail("the dispatch has dynamically shaped operands or results");
     unsigned lhsArgNo = info->lhsArg.getArgNumber();
     unsigned rhsArgNo = info->rhsArg.getArgNumber();
-    unsigned biasArgNo = info->biasArg.getArgNumber();
+    std::optional<unsigned> biasArgNo;
+    if (info->biasArg) biasArgNo = info->biasArg.getArgNumber();
     Value lhs = dispatch.getArguments()[lhsArgNo];
     Value rhs = dispatch.getArguments()[rhsArgNo];
     auto lhsType = cast<RankedTensorType>(lhs.getType());
@@ -728,31 +952,44 @@ void AMDAIEFoldBiasIntoContractionDispatchesPass::runOnOperation() {
     auto lhsElemType = dyn_cast<FloatType>(lhsType.getElementType());
     if (!lhsElemType || !isa<FloatType>(rhsType.getElementType()))
       return fail("the matmul operands are not floats");
+    // A constant weight and bias fold at compile time; otherwise host
+    // dispatches append the bias row at run time.
     IREE::Util::GlobalOp weightGlobal;
     DenseElementsAttr weightAttr = getConstantValue(rhs, &weightGlobal);
-    if (!weightAttr) return fail("the weight is not a constant");
-    Value biasOperand = dispatch.getArguments()[biasArgNo];
-    DenseElementsAttr biasAttr = info->consumer
-                                     ? getConstantValue(biasOperand, nullptr)
-                                     : getBroadcastBias(biasOperand, module);
-    if (!biasAttr || !isa<FloatType>(biasAttr.getElementType()))
-      return fail(info->consumer ? "the bias is not a float constant"
-                                 : "its accumulator input is not a broadcast "
-                                   "of a float constant bias (a residual or "
-                                   "partial sum cannot be folded)");
+    Value biasOperand =
+        biasArgNo ? dispatch.getArguments()[*biasArgNo] : Value();
+    DenseElementsAttr biasAttr;
+    if (info->inlineBias) {
+      biasAttr = getConstantValue(info->inlineBias.getResult(), nullptr);
+      if (!biasAttr || !isa<FloatType>(biasAttr.getElementType()))
+        return fail("the bias is not a float");
+    } else if (info->consumer) {
+      biasAttr = getConstantValue(biasOperand, nullptr);
+      if (!isa<FloatType>(getElementTypeOrSelf(biasOperand.getType())))
+        return fail("the bias is not a float");
+    } else {
+      biasAttr = getBroadcastBias(biasOperand, module);
+      if (!biasAttr || !isa<FloatType>(biasAttr.getElementType()))
+        return fail(
+            "its accumulator input is not a broadcast of a float constant "
+            "bias (a residual or partial sum cannot be folded)");
+    }
 
     SmallVector<AffineMap> maps = info->matmul.getIndexingMapsArray();
-    unsigned lhsKPos = operandDimForLoop(maps[0], /*K=*/2);
-    unsigned rhsKPos = operandDimForLoop(maps[1], /*K=*/2);
-    DenseElementsAttr foldedAttr = appendBiasRow(weightAttr, biasAttr, rhsKPos);
-    if (!foldedAttr) return fail("the weight is not a dense float constant");
+    unsigned lhsKPos = operandDimForLoop(maps[0], info->loops.k);
+    unsigned rhsKPos = operandDimForLoop(maps[1], info->loops.k);
+    DenseElementsAttr foldedAttr =
+        weightAttr && biasAttr ? appendBiasRow(weightAttr, biasAttr, rhsKPos)
+                               : DenseElementsAttr();
+    int64_t k = lhsType.getDimSize(lhsKPos);
     SmallVector<int64_t> lhsShape(lhsType.getShape());
     ++lhsShape[lhsKPos];
-    auto foldedType = cast<RankedTensorType>(foldedAttr.getType());
+    SmallVector<int64_t> rhsShape(rhsType.getShape());
+    ++rhsShape[rhsKPos];
 
     // Executable: K + 1 on both operands, no bias.
     growBinding(rewriter, info->lhsArg, info->lhsLoad, lhsShape);
-    growBinding(rewriter, info->rhsArg, info->rhsLoad, foldedType.getShape());
+    growBinding(rewriter, info->rhsArg, info->rhsLoad, rhsShape);
     if (info->consumer)
       removeBias(rewriter, *info, func);
     else
@@ -766,19 +1003,31 @@ void AMDAIEFoldBiasIntoContractionDispatchesPass::runOnOperation() {
     Value lhsFolded =
         createPaddingDispatch(rewriter, module, lhs, lhsShape, hostAffinity,
                               counter, rewriter.getFloatAttr(lhsElemType, 1.0));
-    Value rhsFolded = createReplacementConstant(
-        rewriter, module, dispatch.getLoc(),
-        "__bias_folded_weight_" + std::to_string(counter++), foldedAttr,
-        weightGlobal, replacedGlobals);
+    Value rhsFolded;
+    if (foldedAttr) {
+      rhsFolded = createReplacementConstant(
+          rewriter, module, dispatch.getLoc(),
+          "__bias_folded_weight_" + std::to_string(counter++), foldedAttr,
+          weightGlobal, replacedGlobals);
+    } else {
+      SmallVector<int64_t> offsets(2, 0);
+      offsets[rhsKPos] = k;
+      rhsFolded = appendBiasAtRunTime(
+          rewriter, module, rhs,
+          getBiasValue(rewriter, dispatch.getLoc(), biasAttr, biasOperand),
+          rhsKPos, 1 - rhsKPos, k + 1, offsets, hostAffinity, counter);
+    }
     dispatch.getArgumentsMutable().slice(lhsArgNo, 1).assign(lhsFolded);
     dispatch.getArgumentsMutable().slice(rhsArgNo, 1).assign(rhsFolded);
-    dispatch.getArgumentsMutable().erase(biasArgNo);
-    // The accumulator's broadcast dispatch (or global load) has no other use,
-    // nor the old weight and the reshapes it was read through.
-    Operation *biasProducer = biasOperand.getDefiningOp();
-    if (biasProducer && biasProducer->use_empty() &&
-        isa<IREE::Flow::DispatchOp, IREE::Util::GlobalLoadOp>(biasProducer))
-      rewriter.eraseOp(biasProducer);
+    if (biasArgNo) {
+      dispatch.getArgumentsMutable().erase(*biasArgNo);
+      // The accumulator's broadcast dispatch (or global load) has no other
+      // use, nor the old weight and the reshapes it was read through.
+      Operation *biasProducer = biasOperand.getDefiningOp();
+      if (biasProducer && biasProducer->use_empty() &&
+          isa<IREE::Flow::DispatchOp, IREE::Util::GlobalLoadOp>(biasProducer))
+        rewriter.eraseOp(biasProducer);
+    }
     eraseDeadProducers(rewriter, rhs);
   }
 

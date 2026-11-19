@@ -118,8 +118,91 @@ module {
 
 // -----
 
-// A bias that is not a compile-time constant cannot be folded; the dispatch
-// would reach the backend with three inputs, so the pass fails here.
+// A 1x1 conv as IREE gives it, a matmul-like generic with the LHS [K, M], whose
+// small bias IREE inlined into the executable as an `arith.constant`: the
+// constant folds like a bias binding, as the weight's new last K row, and the
+// LHS gets its ones row at K index 2.
+
+// CHECK-LABEL: util.global private @__bias_folded_weight_1
+// CHECK-SAME:    dense<{{\[}}[1.000000e+00, 2.000000e+00, 5.000000e-01], [3.000000e+00, 4.000000e+00, -2.500000e-01]]> : tensor<2x3xf32>
+// CHECK-LABEL: func.func @conv1x1_inline_bias
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x4xf32>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x3xf32>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x2xf32>>
+// CHECK-NOT:     arith.constant dense
+// CHECK:         %[[MM:.+]] = linalg.generic {{.*}} ins(%{{.+}}, %{{.+}} : tensor<3x4xf32>, tensor<2x3xf32>)
+// CHECK:         linalg.generic {{.*}} ins(%[[MM]] : tensor<4x2xf32>)
+// CHECK-NOT:       arith.addf
+// CHECK:           arith.cmpf
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[LHS:.+]] = flow.dispatch @pad_executable_0::@pad_dispatch_0(%arg0, %{{.+}}) {{.*}} : (tensor<2x4xf32>, tensor<3x4xf32>)
+// CHECK:         %[[W:.+]] = util.global.load immutable @__bias_folded_weight_1 : tensor<2x3xf32>
+// CHECK:         flow.dispatch @dispatch_0::@conv1x1_inline_bias(%[[LHS]], %[[W]]) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<3x4xf32>, tensor<2x3xf32>) -> tensor<4x2xf32>
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv1x1_inline_bias workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv1x1_inline_bias(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x4xf32>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2xf32>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x2xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %bias = arith.constant dense<[0.5, -0.25]> : tensor<2xf32>
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [2, 4], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x4xf32>> -> tensor<2x4xf32>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [2, 2], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2xf32>> -> tensor<2x2xf32>
+        %2 = tensor.empty() : tensor<4x2xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<4x2xf32>) -> tensor<4x2xf32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d2, d0)>, affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = ["parallel", "parallel", "reduction"]} ins(%0, %1 : tensor<2x4xf32>, tensor<2x2xf32>) outs(%3 : tensor<4x2xf32>) {
+        ^bb0(%in: f32, %in_0: f32, %out: f32):
+          %6 = arith.mulf %in, %in_0 : f32
+          %7 = arith.addf %out, %6 : f32
+          linalg.yield %7 : f32
+        } -> tensor<4x2xf32>
+        %5 = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]} ins(%4, %bias : tensor<4x2xf32>, tensor<2xf32>) outs(%2 : tensor<4x2xf32>) {
+        ^bb0(%in: f32, %in_0: f32, %out: f32):
+          %6 = arith.addf %in, %in_0 : f32
+          %7 = arith.cmpf ugt, %6, %cst : f32
+          %8 = arith.select %7, %6, %cst : f32
+          linalg.yield %8 : f32
+        } -> tensor<4x2xf32>
+        iree_tensor_ext.dispatch.tensor.store %5, %arg2, offsets = [0, 0], sizes = [4, 2], strides = [1, 1] : tensor<4x2xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x2xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<2x4xf32>) -> tensor<4x2xf32> {
+    %w = arith.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>
+    %0 = flow.dispatch @dispatch_0::@conv1x1_inline_bias(%arg0, %w) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<2x4xf32>, tensor<2x2xf32>) -> tensor<4x2xf32>
+    util.return %0 : tensor<4x2xf32>
+  }
+}
+
+// -----
+
+// A bias that is not a compile-time constant folds at run time: host
+// dispatches grow the weight's K with zeros, write the bias (converted to the
+// weight type) as a [1, N] block, and copy it into K row 2. The LHS gets its
+// ones column as for a constant bias.
+
+// CHECK-LABEL: func.func @fc_runtime_bias
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x3xf32>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<3x2xf32>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2xf32>>
+// CHECK-NOT:     arith.addf %{{.+}}, %{{.+}} : f32
+// CHECK:         linalg.matmul
+// CHECK-NOT:     linalg.generic
+// CHECK-LABEL: func.func @bias_dispatch_
+// CHECK-SAME:    readonly:tensor<2xf32>
+// CHECK-SAME:    writeonly:tensor<1x2xf32>
+// CHECK:         linalg.generic {indexing_maps = [#{{.+}}, #{{.+}}]
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[ONES:.+]] = flow.dispatch @pad_executable_{{.+}}(%arg0, %{{.+}}) {{.*}} : (tensor<2x2xf32>, tensor<2x3xf32>)
+// CHECK:         %[[WPAD:.+]] = flow.dispatch @pad_executable_{{.+}}(%{{.+}}, %{{.+}}) {{.*}} : (tensor<2x2xf32>, tensor<3x2xf32>)
+// CHECK:         %[[BIAS:.+]] = flow.dispatch @bias_executable_{{.+}}(%arg1) {{.*}} : (tensor<2xf32>) -> tensor<1x2xf32>
+// CHECK:         %[[W:.+]] = flow.dispatch @insert_executable_{{.+}}(%[[BIAS]], %[[WPAD]])
+// CHECK:         flow.dispatch @dispatch_0::@fc_runtime_bias(%[[ONES]], %[[W]]) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
 module {
   util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
   util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
@@ -149,7 +232,6 @@ module {
   }
   util.func public @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2xf32>) -> tensor<2x2xf32> {
     %w = arith.constant dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xf32>
-    // expected-error @+1 {{cannot fold the bias of this NPU contraction dispatch into K: the bias is not a float constant}}
     %0 = flow.dispatch @dispatch_0::@fc_runtime_bias(%arg0, %w, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2xf32>) -> tensor<2x2xf32>
     util.return %0 : tensor<2x2xf32>
   }
@@ -1104,5 +1186,243 @@ module {
     // expected-error @+1 {{cannot fold the bias of this NPU conv dispatch into its input channels: its input, filter or bias is also read by another op of the dispatch}}
     %0 = flow.dispatch @dispatch_0::@conv_bias_twice(%arg0, %w, %b) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<2x2x7xbf16>, tensor<1x1x7x2xbf16>, tensor<2xf32>) -> tensor<2x2x2xf32>
     util.return %0 : tensor<2x2x2xf32>
+  }
+}
+
+// -----
+
+// A 1x1 conv as IREE gives it, a matmul-like generic with a transposed weight
+// [N, K] and a fused constant bias: folded as for a `linalg.matmul`, the
+// weight gets the bias as its last K column.
+
+// CHECK-LABEL: util.global private @__bias_folded_weight_1
+// CHECK-SAME:    dense<{{\[}}[1.000000e+00, 2.000000e+00, 5.000000e-01], [3.000000e+00, 4.000000e+00, -2.500000e-01]]> : tensor<2x3xbf16>
+// CHECK-LABEL: func.func @conv1x1_matmul_like
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<4x3xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x3xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x2xf32>>
+// CHECK:         %[[MM:.+]] = linalg.generic {{.*}} ins(%{{.+}}, %{{.+}} : tensor<4x3xbf16>, tensor<2x3xbf16>)
+// CHECK:         linalg.generic {{.*}} ins(%[[MM]] : tensor<4x2xf32>)
+// CHECK-NOT:       arith.addf
+// CHECK:           arith.cmpf
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  util.global private @weight {stream.affinity.default = #hal.device.affinity<@cpu>} = dense<[[1.0, 2.0], [3.0, 4.0]]> : tensor<2x2xbf16>
+  util.global private @bias {stream.affinity.default = #hal.device.affinity<@cpu>} = dense<[0.5, -0.25]> : tensor<2xf32>
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv1x1_matmul_like workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv1x1_matmul_like(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<4x2xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2xf32>>, %arg3: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x2xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [4, 2], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<4x2xbf16>> -> tensor<4x2xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [2, 2], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2xbf16>> -> tensor<2x2xbf16>
+        %2 = iree_tensor_ext.dispatch.tensor.load %arg2, offsets = [0], sizes = [2], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2xf32>> -> tensor<2xf32>
+        %3 = tensor.empty() : tensor<4x2xf32>
+        %4 = linalg.fill ins(%cst : f32) outs(%3 : tensor<4x2xf32>) -> tensor<4x2xf32>
+        %5 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = ["parallel", "parallel", "reduction"]} ins(%0, %1 : tensor<4x2xbf16>, tensor<2x2xbf16>) outs(%4 : tensor<4x2xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %8 = arith.extf %in : bf16 to f32
+          %9 = arith.extf %in_0 : bf16 to f32
+          %10 = arith.mulf %8, %9 : f32
+          %11 = arith.addf %out, %10 : f32
+          linalg.yield %11 : f32
+        } -> tensor<4x2xf32>
+        %6 = linalg.generic {indexing_maps = [affine_map<(d0, d1) -> (d0, d1)>, affine_map<(d0, d1) -> (d1)>, affine_map<(d0, d1) -> (d0, d1)>], iterator_types = ["parallel", "parallel"]} ins(%5, %2 : tensor<4x2xf32>, tensor<2xf32>) outs(%3 : tensor<4x2xf32>) {
+        ^bb0(%in: f32, %in_0: f32, %out: f32):
+          %8 = arith.addf %in, %in_0 : f32
+          %9 = arith.cmpf ugt, %8, %cst : f32
+          %10 = arith.select %9, %8, %cst : f32
+          linalg.yield %10 : f32
+        } -> tensor<4x2xf32>
+        iree_tensor_ext.dispatch.tensor.store %6, %arg3, offsets = [0, 0], sizes = [4, 2], strides = [1, 1] : tensor<4x2xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x2xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<4x2xbf16>) -> tensor<4x2xf32> {
+    %w = util.global.load immutable @weight : tensor<2x2xbf16>
+    %b = util.global.load immutable @bias : tensor<2xf32>
+    %0 = flow.dispatch @dispatch_0::@conv1x1_matmul_like(%arg0, %w, %b) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<4x2xbf16>, tensor<2x2xbf16>, tensor<2xf32>) -> tensor<4x2xf32>
+    util.return %0 : tensor<4x2xf32>
+  }
+}
+
+// -----
+
+// A native conv whose FHWC filter and bias are not constants: host dispatches
+// pad the filter's input channels to 8 with zeros, write the bias as a
+// [OC, 1, 1, 1] bf16 block and copy it into input channel IC = 4 of the center
+// tap; the input gets its ones channels as for a constant bias.
+
+// CHECK-LABEL: func.func @conv_runtime_bias
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x6x8xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x3x3x8xbf16>>
+// CHECK-SAME:    %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x4x2xf32>>
+// CHECK:         linalg.generic {{.*}} ins(%{{[0-9]+}} : tensor<4x4x2xf32>)
+// CHECK-NEXT:    ^bb0
+// CHECK-NEXT:      arith.cmpf
+// CHECK-LABEL: func.func @bias_dispatch_
+// CHECK-SAME:    readonly:tensor<2xf32>
+// CHECK-SAME:    writeonly:tensor<2x1x1x1xbf16>
+// CHECK:           arith.truncf
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[IN:.+]] = flow.dispatch @pad_executable_{{.+}}(%arg0, %{{.+}}) {{.*}} : (tensor<6x6x4xbf16>, tensor<6x6x8xbf16>)
+// CHECK:         %[[FPAD:.+]] = flow.dispatch @pad_executable_{{.+}}(%arg1, %{{.+}}) {{.*}} : (tensor<2x3x3x4xbf16>, tensor<2x3x3x8xbf16>)
+// CHECK:         %[[BIAS:.+]] = flow.dispatch @bias_executable_{{.+}}(%arg2) {{.*}} : (tensor<2xf32>) -> tensor<2x1x1x1xbf16>
+// CHECK:         %[[F:.+]] = flow.dispatch @insert_executable_{{.+}}(%[[BIAS]], %[[FPAD]])
+// CHECK:         flow.dispatch @dispatch_0::@conv_runtime_bias(%[[IN]], %[[F]])
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv_runtime_bias workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv_runtime_bias(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x6x4xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x3x3x4xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2xf32>>, %arg3: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x4x2xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [6, 6, 4], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<6x6x4xbf16>> -> tensor<6x6x4xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0, 0], sizes = [2, 3, 3, 4], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x3x3x4xbf16>> -> tensor<2x3x3x4xbf16>
+        %2 = iree_tensor_ext.dispatch.tensor.load %arg2, offsets = [0], sizes = [2], strides = [1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2xf32>> -> tensor<2xf32>
+        %3 = tensor.empty() : tensor<4x4x2xf32>
+        %4 = linalg.fill ins(%cst : f32) outs(%3 : tensor<4x4x2xf32>) -> tensor<4x4x2xf32>
+        %5 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d2, d3, d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%0, %1 : tensor<6x6x4xbf16>, tensor<2x3x3x4xbf16>) outs(%4 : tensor<4x4x2xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %8 = arith.extf %in : bf16 to f32
+          %9 = arith.extf %in_0 : bf16 to f32
+          %10 = arith.mulf %8, %9 : f32
+          %11 = arith.addf %out, %10 : f32
+          linalg.yield %11 : f32
+        } -> tensor<4x4x2xf32>
+        %6 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%5, %2 : tensor<4x4x2xf32>, tensor<2xf32>) outs(%3 : tensor<4x4x2xf32>) {
+        ^bb0(%in: f32, %in_0: f32, %out: f32):
+          %8 = arith.addf %in, %in_0 : f32
+          %9 = arith.cmpf ugt, %8, %cst : f32
+          %10 = arith.select %9, %8, %cst : f32
+          linalg.yield %10 : f32
+        } -> tensor<4x4x2xf32>
+        iree_tensor_ext.dispatch.tensor.store %6, %arg3, offsets = [0, 0, 0], sizes = [4, 4, 2], strides = [1, 1, 1] : tensor<4x4x2xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<4x4x2xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<6x6x4xbf16>, %arg1: tensor<2x3x3x4xbf16>, %arg2: tensor<2xf32>) -> tensor<4x4x2xf32> {
+    %0 = flow.dispatch @dispatch_0::@conv_runtime_bias(%arg0, %arg1, %arg2) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<6x6x4xbf16>, tensor<2x3x3x4xbf16>, tensor<2xf32>) -> tensor<4x4x2xf32>
+    util.return %0 : tensor<4x4x2xf32>
+  }
+}
+
+// -----
+
+// Native conv with one output channel, whose bias add IREE folded into the
+// conv's fill, `fill(0.5)`: the bias is 0.5 for every output channel. It moves
+// into the input channels like a bias binding (IC = 7 grows to 8, the
+// filter's new channel holds 0.5) and the fill becomes 0.
+
+// CHECK-LABEL: util.global private @__bias_folded_weight_1
+// CHECK-SAME:    dense<{{\[\[\[}}[1.000000e+00], [2.000000e+00], [3.000000e+00], [4.000000e+00], [5.000000e+00], [6.000000e+00], [7.000000e+00], [5.000000e-01]]]]> : tensor<1x1x8x1xbf16>
+// CHECK-LABEL: func.func @conv_fill_bias
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2x8xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x8x1xbf16>>
+// CHECK:         %[[ZERO:.+]] = arith.constant 0.000000e+00 : f32
+// CHECK:         linalg.fill ins(%[[ZERO]] : f32)
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[IN:.+]] = flow.dispatch @pad_executable_0::@pad_dispatch_0(%arg0, %{{.+}})
+// CHECK:         %[[W:.+]] = util.global.load immutable @__bias_folded_weight_1 : tensor<1x1x8x1xbf16>
+// CHECK:         flow.dispatch @dispatch_0::@conv_fill_bias(%[[IN]], %[[W]])
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  util.global private @weight {stream.affinity.default = #hal.device.affinity<@cpu>} = dense<[[[[1.0], [2.0], [3.0], [4.0], [5.0], [6.0], [7.0]]]]> : tensor<1x1x7x1xbf16>
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv_fill_bias workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv_fill_bias(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2x7xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x7x1xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2x1xf32>>) {
+        %bias = arith.constant 5.000000e-01 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [2, 2, 7], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2x7xbf16>> -> tensor<2x2x7xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0, 0], sizes = [1, 1, 7, 1], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x7x1xbf16>> -> tensor<1x1x7x1xbf16>
+        %3 = tensor.empty() : tensor<2x2x1xf32>
+        %4 = linalg.fill ins(%bias : f32) outs(%3 : tensor<2x2x1xf32>) -> tensor<2x2x1xf32>
+        %5 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d3, d4, d5, d2)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%0, %1 : tensor<2x2x7xbf16>, tensor<1x1x7x1xbf16>) outs(%4 : tensor<2x2x1xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %8 = arith.extf %in : bf16 to f32
+          %9 = arith.extf %in_0 : bf16 to f32
+          %10 = arith.mulf %8, %9 : f32
+          %11 = arith.addf %out, %10 : f32
+          linalg.yield %11 : f32
+        } -> tensor<2x2x1xf32>
+        iree_tensor_ext.dispatch.tensor.store %5, %arg2, offsets = [0, 0, 0], sizes = [2, 2, 1], strides = [1, 1, 1] : tensor<2x2x1xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2x1xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<2x2x7xbf16>) -> tensor<2x2x1xf32> {
+    %w = util.global.load immutable @weight : tensor<1x1x7x1xbf16>
+    %0 = flow.dispatch @dispatch_0::@conv_fill_bias(%arg0, %w) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<2x2x7xbf16>, tensor<1x1x7x1xbf16>) -> tensor<2x2x1xf32>
+    util.return %0 : tensor<2x2x1xf32>
+  }
+}
+
+// -----
+
+// Native conv with one output channel and a run-time bias, which reaches the
+// executable as a rank-0 tensor read through `()`: the single value folds into
+// the filter's new input channel like a per-channel bias, by host dispatches.
+
+// CHECK-LABEL: func.func @conv_scalar_bias
+// CHECK-SAME:    %arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2x8xbf16>>
+// CHECK-SAME:    %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x8x1xbf16>>
+// CHECK:         %[[CONV:.+]] = linalg.generic
+// CHECK-NEXT:    ^bb0
+// CHECK:         iree_tensor_ext.dispatch.tensor.store %[[CONV]]
+// CHECK-LABEL: util.func public @main
+// CHECK:         %[[B:.+]] = flow.tensor.reshape %arg2 : tensor<f32> -> tensor<1xf32>
+// CHECK:         flow.dispatch @bias_executable_{{.+}}(%[[B]])
+// CHECK:         flow.dispatch @dispatch_0::@conv_scalar_bias(%{{.+}}, %{{.+}}) {{.*}} : (tensor<2x2x8xbf16>, tensor<1x1x8x1xbf16>) -> tensor<2x2x1xf32>
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @conv_scalar_bias workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @conv_scalar_bias(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2x7xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x7x1xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<readonly:tensor<f32>>, %arg3: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2x1xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0, 0], sizes = [2, 2, 7], strides = [1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<2x2x7xbf16>> -> tensor<2x2x7xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0, 0, 0], sizes = [1, 1, 7, 1], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<1x1x7x1xbf16>> -> tensor<1x1x7x1xbf16>
+        %2 = iree_tensor_ext.dispatch.tensor.load %arg2, offsets = [], sizes = [], strides = [] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<f32>> -> tensor<f32>
+        %3 = tensor.empty() : tensor<2x2x1xf32>
+        %4 = linalg.fill ins(%cst : f32) outs(%3 : tensor<2x2x1xf32>) -> tensor<2x2x1xf32>
+        %5 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d3, d4, d5, d2)>, affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%0, %1 : tensor<2x2x7xbf16>, tensor<1x1x7x1xbf16>) outs(%4 : tensor<2x2x1xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %8 = arith.extf %in : bf16 to f32
+          %9 = arith.extf %in_0 : bf16 to f32
+          %10 = arith.mulf %8, %9 : f32
+          %11 = arith.addf %out, %10 : f32
+          linalg.yield %11 : f32
+        } -> tensor<2x2x1xf32>
+        %6 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> ()>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%5, %2 : tensor<2x2x1xf32>, tensor<f32>) outs(%3 : tensor<2x2x1xf32>) {
+        ^bb0(%in: f32, %in_0: f32, %out: f32):
+          %8 = arith.addf %in, %in_0 : f32
+          linalg.yield %8 : f32
+        } -> tensor<2x2x1xf32>
+        iree_tensor_ext.dispatch.tensor.store %6, %arg3, offsets = [0, 0, 0], sizes = [2, 2, 1], strides = [1, 1, 1] : tensor<2x2x1xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<2x2x1xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<2x2x7xbf16>, %arg1: tensor<1x1x7x1xbf16>, %arg2: tensor<f32>) -> tensor<2x2x1xf32> {
+    %0 = flow.dispatch @dispatch_0::@conv_scalar_bias(%arg0, %arg1, %arg2) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<2x2x7xbf16>, tensor<1x1x7x1xbf16>, tensor<f32>) -> tensor<2x2x1xf32>
+    util.return %0 : tensor<2x2x1xf32>
   }
 }

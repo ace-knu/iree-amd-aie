@@ -59,7 +59,7 @@ IREE::HAL::DeviceAffinityAttr getHostAffinity(ModuleOp module);
 
 /// First index `i` such that no `pad_executable_i` / `crop_executable_i` /
 /// `concat_executable_i` / `halo_executable_i` / `insert_executable_i` /
-/// `filter_executable_i` / `relayout_executable_i` /
+/// `filter_executable_i` / `relayout_executable_i` / `bias_executable_i` /
 /// `__padded_constant_i` / `__bias_folded_weight_i` / `__conv_fhwc_weight_i` /
 /// `__relaid_constant_i` symbol exists yet in `module`: the helper builders
 /// number their executables and globals from it, so the Flow-phase dispatch
