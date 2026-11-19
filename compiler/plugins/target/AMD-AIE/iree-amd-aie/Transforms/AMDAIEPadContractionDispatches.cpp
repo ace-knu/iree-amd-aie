@@ -60,6 +60,7 @@
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 
 #define DEBUG_TYPE "iree-amdaie-pad-contraction-dispatches"
@@ -156,6 +157,51 @@ struct MatmulInfo {
   BlockArgument outArg;                          // the output binding
   linalg::GenericOp epilogue;  // unary elementwise op on the result, or null
 };
+
+/// A matmul-like generic whose inputs come in the other order, the [K, N]
+/// operand first and the [M, K] one second, becomes the same matmul with its
+/// inputs (and their maps and payload arguments) swapped, the order
+/// `getMatmulLoops` and the pipelines take. IREE gives this form to a 1x1 conv
+/// whose filter is not a constant: `out[oc, hw] = x[ic, hw] * w[oc, ic]`,
+/// NCHW kept, the input first. Only the IR changes, no data moves; the
+/// payload's product swaps its factors too (the matmul body matcher wants the
+/// LHS argument first), which multiplication allows.
+static void swapReversedMatmulInputs(IRRewriter &rewriter, func::FuncOp func) {
+  SmallVector<linalg::GenericOp> candidates;
+  func.walk([&](linalg::GenericOp op) {
+    if (op.getNumDpsInputs() == 2 && op.getNumDpsInits() == 1 &&
+        op.getNumLoops() == 3 && op.getNumReductionLoops() == 1 &&
+        failed(getMatmulLoops(op)))
+      candidates.push_back(op);
+  });
+  for (linalg::GenericOp op : candidates) {
+    SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+    rewriter.setInsertionPoint(op);
+    Block *body = op.getBlock();
+    auto newOp = linalg::GenericOp::create(
+        rewriter, op.getLoc(), op->getResultTypes(),
+        ValueRange{op.getDpsInputs()[1], op.getDpsInputs()[0]},
+        op.getDpsInits(), ArrayRef<AffineMap>{maps[1], maps[0], maps[2]},
+        op.getIteratorTypesArray(),
+        [&](OpBuilder &b, Location loc, ValueRange args) {
+          IRMapping mapping;
+          mapping.map(body->getArgument(0), args[1]);
+          mapping.map(body->getArgument(1), args[0]);
+          mapping.map(body->getArgument(2), args[2]);
+          for (Operation &inner : body->getOperations()) {
+            Operation *cloned = b.clone(inner, mapping);
+            if (isa<arith::MulFOp, arith::MulIOp>(cloned))
+              cloned->setOperands({cloned->getOperand(1),
+                                   cloned->getOperand(0)});
+          }
+        });
+    if (failed(getMatmulLoops(newOp))) {
+      rewriter.eraseOp(newOp);
+      continue;
+    }
+    rewriter.replaceOp(op, newOp->getResults());
+  }
+}
 
 /// Inspects the func for a single plain matmul: LHS/RHS from full-tensor loads
 /// of bindings, an `empty`+`fill` output init, and the matmul result stored to
@@ -348,6 +394,9 @@ void AMDAIEPadContractionDispatchesPass::runOnOperation() {
 
     func::FuncOp func = getDispatchFunc(dispatch, module);
     if (!func) continue;
+    // The swap changes no binding, so a shared executable is swapped by its
+    // first caller and later callers find nothing to swap.
+    swapReversedMatmulInputs(rewriter, func);
     std::optional<MatmulInfo> info = getMatmulInfo(func);
     if (!info) continue;
 

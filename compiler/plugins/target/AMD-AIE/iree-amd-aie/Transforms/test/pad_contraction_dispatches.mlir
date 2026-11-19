@@ -1173,3 +1173,57 @@ module {
     util.return %0 : tensor<256x128xf32>
   }
 }
+
+// -----
+
+// A 1x1 conv whose filter is not a constant, as IREE gives it: NCHW kept,
+// `out[oc, hw] = x[ic, hw] * w[oc, ic]`, the [K, N] input first and the
+// [M, K] filter second. The inputs swap (maps and product factors with them)
+// into a plain [M, K] x [K, N] matmul; the shapes are already divisible, so
+// nothing is padded.
+
+// CHECK-LABEL: func.func @reversed_matmul
+// CHECK:         %[[X:.+]] = iree_tensor_ext.dispatch.tensor.load %arg0
+// CHECK:         %[[W:.+]] = iree_tensor_ext.dispatch.tensor.load %arg1
+// CHECK:         linalg.generic {indexing_maps = [#[[LHS:.+]], #[[RHS:.+]], #[[OUT:.+]]], iterator_types = ["parallel", "parallel", "reduction"]} ins(%[[W]], %[[X]] : tensor<64x32xbf16>, tensor<32x128xbf16>)
+// CHECK-NEXT:    ^bb0(%[[A:.+]]: bf16, %[[B:.+]]: bf16, %[[C:.+]]: f32):
+// CHECK-NEXT:      %[[EA:.+]] = arith.extf %[[B]]
+// CHECK-NEXT:      %[[EB:.+]] = arith.extf %[[A]]
+// CHECK-NEXT:      %[[M:.+]] = arith.mulf %[[EB]], %[[EA]]
+// CHECK-NEXT:      arith.addf %[[C]], %[[M]]
+// CHECK-LABEL: util.func public @main
+// CHECK-NOT:     pad_dispatch
+// CHECK:         flow.dispatch @dispatch_0::@reversed_matmul(%arg0, %arg1)
+module {
+  util.global private @npu = #hal.device.target<"amdxdna", [#hal.executable.target<"amd-aie", "amdaie-pdi-fb", {num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "none"}>]> : !hal.device
+  util.global private @cpu = #hal.device.target<"local", [#hal.executable.target<"llvm-cpu", "embedded-elf-x86_64", {}>]> : !hal.device
+  flow.executable private @dispatch_0 {
+    flow.executable.export public @reversed_matmul workgroups() -> (index, index, index) {
+      %x, %y, %z = iree_tensor_ext.dispatch.workgroup_count_from_slice()
+      flow.return %x, %y, %z : index, index, index
+    }
+    builtin.module {
+      func.func @reversed_matmul(%arg0: !iree_tensor_ext.dispatch.tensor<readonly:tensor<32x128xbf16>>, %arg1: !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x32xbf16>>, %arg2: !iree_tensor_ext.dispatch.tensor<writeonly:tensor<64x128xf32>>) {
+        %cst = arith.constant 0.000000e+00 : f32
+        %0 = iree_tensor_ext.dispatch.tensor.load %arg0, offsets = [0, 0], sizes = [32, 128], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<32x128xbf16>> -> tensor<32x128xbf16>
+        %1 = iree_tensor_ext.dispatch.tensor.load %arg1, offsets = [0, 0], sizes = [64, 32], strides = [1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x32xbf16>> -> tensor<64x32xbf16>
+        %2 = tensor.empty() : tensor<64x128xf32>
+        %3 = linalg.fill ins(%cst : f32) outs(%2 : tensor<64x128xf32>) -> tensor<64x128xf32>
+        %4 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = ["parallel", "parallel", "reduction"]} ins(%0, %1 : tensor<32x128xbf16>, tensor<64x32xbf16>) outs(%3 : tensor<64x128xf32>) {
+        ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+          %5 = arith.extf %in : bf16 to f32
+          %6 = arith.extf %in_0 : bf16 to f32
+          %7 = arith.mulf %5, %6 : f32
+          %8 = arith.addf %out, %7 : f32
+          linalg.yield %8 : f32
+        } -> tensor<64x128xf32>
+        iree_tensor_ext.dispatch.tensor.store %4, %arg2, offsets = [0, 0], sizes = [64, 128], strides = [1, 1] : tensor<64x128xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<64x128xf32>>
+        return
+      }
+    }
+  }
+  util.func public @main(%arg0: tensor<32x128xbf16>, %arg1: tensor<64x32xbf16>) -> tensor<64x128xf32> {
+    %0 = flow.dispatch @dispatch_0::@reversed_matmul(%arg0, %arg1) {stream.affinity = #hal.device.affinity<@npu>} : (tensor<32x128xbf16>, tensor<64x32xbf16>) -> tensor<64x128xf32>
+    util.return %0 : tensor<64x128xf32>
+  }
+}
