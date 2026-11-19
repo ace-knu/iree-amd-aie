@@ -113,6 +113,13 @@ struct AMDAIESession
     placementOptions.acceleratePooling = options.acceleratePooling;
     passManager.addPass(
         AMDAIE::createAMDAIEAssignDeviceAffinitiesPass(placementOptions));
+    // An NPU contraction or conv dispatch whose result IREE stores transposed
+    // (the channels-last conv's NHWC -> NCHW fused into its epilogue, when the
+    // conv's result is the graph's) stores its own layout instead, and a host
+    // dispatch transposes it, so the passes below and the NPU pipelines see an
+    // epilogue with identity maps. No-op without such a dispatch.
+    passManager.addPass(
+        AMDAIE::createAMDAIESplitOutputTransposeDispatchesPass());
     // Rewrite the conv of native conv dispatches (`native_conv`) into the form
     // the native conv pipeline takes: unit window loops IREE folded away (1xK,
     // Kx1, 1x1 convs) put back, the filter relaid out to FHWC (the HWCF of the

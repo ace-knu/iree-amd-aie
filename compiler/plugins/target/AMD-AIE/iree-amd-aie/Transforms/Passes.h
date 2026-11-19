@@ -127,6 +127,10 @@ std::unique_ptr<Pass> createAMDAIEPadPoolingDispatchesPass();
 /// K at the Flow dispatch boundary, so they keep two inputs.
 std::unique_ptr<Pass> createAMDAIEFoldBiasIntoContractionDispatchesPass();
 
+/// Create a pass moving the output transpose fused into NPU contraction and
+/// conv dispatches out to a host relayout dispatch.
+std::unique_ptr<Pass> createAMDAIESplitOutputTransposeDispatchesPass();
+
 /// Create a pass to split the output rows of NPU native conv dispatches into
 /// halo chunks over the array columns at the Flow dispatch boundary.
 std::unique_ptr<Pass> createAMDAIEChunkConvDispatchesPass();

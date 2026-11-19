@@ -123,6 +123,7 @@ iree_cc_library(
     "AMDAIESplitControlPacketData.cpp"
     "AMDAIESplitLogicalObjFifos.cpp"
     "AMDAIESplitLogicalObjFifosForConnectionReuse.cpp"
+    "AMDAIESplitOutputTransposeDispatches.cpp"
     "AMDAIETemporaryAllocBufferization.cpp"
     "AMDAIETile.cpp"
     "AMDAIETileAndFuse.cpp"

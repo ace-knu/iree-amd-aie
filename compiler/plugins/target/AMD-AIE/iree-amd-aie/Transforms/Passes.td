@@ -123,6 +123,13 @@ def AMDAIEFoldBiasIntoContractionDispatches :
       "mlir::iree_compiler::AMDAIE::createAMDAIEFoldBiasIntoContractionDispatchesPass()";
 }
 
+def AMDAIESplitOutputTransposeDispatches :
+    Pass<"iree-amdaie-split-output-transpose-dispatches", "ModuleOp"> {
+  let summary = "Move the output transpose fused into NPU contraction and conv dispatches (an elementwise consumer whose output map permutes the contraction result, as the channels-last conv's NHWC -> NCHW) out to a host relayout dispatch at the Flow dispatch boundary, so the dispatch stores the contraction's own layout.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIESplitOutputTransposeDispatchesPass()";
+}
+
 def AMDAIENormalizeConvDispatches :
     Pass<"iree-amdaie-normalize-conv-dispatches", "ModuleOp"> {
   let summary = "Rewrite the conv of NPU native conv dispatches into the form the native conv pipeline takes at the Flow dispatch boundary (unit window loops IREE folded away put back, the filter relaid out to FHWC, a named conv generalized).";
