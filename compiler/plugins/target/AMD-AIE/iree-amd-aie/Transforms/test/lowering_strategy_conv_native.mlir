@@ -1,4 +1,5 @@
 // RUN: iree-opt --split-input-file --pass-pipeline='builtin.module(iree-amdaie-lowering-strategy{target-device=npu4 num-rows=4 num-cols=8})' %s | FileCheck %s
+// RUN: iree-opt --split-input-file --pass-pipeline='builtin.module(iree-amdaie-lowering-strategy{target-device=npu4 num-rows=4 num-cols=8 enable-ukernels=all})' %s | FileCheck %s --check-prefix=UK
 
 // With `native_conv` in the target config, a 2-D conv generic (unit strides
 // and dilations, see `getConvDims`; iree-compile generalizes named convs, and a
@@ -331,6 +332,49 @@ module attributes {hal.executable.target = #target} {
       linalg.yield %30 : f32
     } -> tensor<7x7x100xf32>
     iree_tensor_ext.dispatch.tensor.store %8, %2, offsets = [0, 0, 0], sizes = [7, 7, 100], strides = [1, 1, 1] : tensor<7x7x100xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<7x7x100xf32>>
+    return
+  }
+}
+
+// -----
+
+// With the conv ukernel, a channel chunk of two 8-channel groups makes the
+// L2 -> L1 DMA count the input tile's pixels in one core BD dim, which may not
+// exceed the core DMA's wrap limit (255): a 4 x 32 core tile of a 5x5 conv
+// reads 8 x 36 = 288 pixels, so the chunk is one group (8 channels), not 16.
+// (Without the ukernel, first RUN line, the chunk is 16 channels.)
+// UK{LITERAL}: #config = #iree_codegen.lowering_config<tile_sizes = [[7, 4, 32, 64, 0, 0, 0], [0, 0, 0, 0, 0, 0, 8], [1, 0, 0, 16, 0, 0, 0]]>
+// UK:          func.func @conv_ukernel_5x5_pixels_over_wrap
+// CHECK:       #config = #iree_codegen.lowering_config<tile_sizes = [
+// CHECK-SAME:      [7, 4, 32, 64, 0, 0, 0], [0, 0, 0, 0, 0, 0, 16], [1, 0, 0, 16, 0, 0, 0]
+// CHECK-SAME:  ]>
+// CHECK:       func.func @conv_ukernel_5x5_pixels_over_wrap
+#pipeline_layout = #hal.pipeline.layout<bindings = [
+  <storage_buffer>,
+  <storage_buffer>,
+  <storage_buffer>
+]>
+#target = #hal.executable.target<"amd-aie", "amdaie-pdi-fb", {native_conv = true, num_cols = 8 : i32, num_rows = 4 : i32, target_device = "npu4", ukernels = "all"}>
+module attributes {hal.executable.target = #target} {
+  func.func @conv_ukernel_5x5_pixels_over_wrap() {
+    %cst = arith.constant 0.000000e+00 : f32
+    %c0 = arith.constant 0 : index
+    %0 = hal.interface.binding.subspan layout(#pipeline_layout) binding(0) alignment(64) offset(%c0) flags(ReadOnly) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<7x8x36x64xbf16>>
+    %1 = hal.interface.binding.subspan layout(#pipeline_layout) binding(1) alignment(64) offset(%c0) flags(ReadOnly) : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x5x5x64xbf16>>
+    %2 = hal.interface.binding.subspan layout(#pipeline_layout) binding(2) alignment(64) offset(%c0) : !iree_tensor_ext.dispatch.tensor<writeonly:tensor<7x4x32x64xf32>>
+    %3 = iree_tensor_ext.dispatch.tensor.load %0, offsets = [0, 0, 0, 0], sizes = [7, 8, 36, 64], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<7x8x36x64xbf16>> -> tensor<7x8x36x64xbf16>
+    %4 = iree_tensor_ext.dispatch.tensor.load %1, offsets = [0, 0, 0, 0], sizes = [64, 5, 5, 64], strides = [1, 1, 1, 1] : !iree_tensor_ext.dispatch.tensor<readonly:tensor<64x5x5x64xbf16>> -> tensor<64x5x5x64xbf16>
+    %5 = tensor.empty() : tensor<7x4x32x64xf32>
+    %6 = linalg.fill ins(%cst : f32) outs(%5 : tensor<7x4x32x64xf32>) -> tensor<7x4x32x64xf32>
+    %7 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1 + d4, d2 + d5, d6)>, affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d3, d4, d5, d6)>, affine_map<(d0, d1, d2, d3, d4, d5, d6) -> (d0, d1, d2, d3)>], iterator_types = ["parallel", "parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]} ins(%3, %4 : tensor<7x8x36x64xbf16>, tensor<64x5x5x64xbf16>) outs(%6 : tensor<7x4x32x64xf32>) {
+    ^bb0(%in: bf16, %in_0: bf16, %out: f32):
+      %8 = arith.extf %in : bf16 to f32
+      %9 = arith.extf %in_0 : bf16 to f32
+      %10 = arith.mulf %8, %9 : f32
+      %11 = arith.addf %out, %10 : f32
+      linalg.yield %11 : f32
+    } -> tensor<7x4x32x64xf32>
+    iree_tensor_ext.dispatch.tensor.store %7, %2, offsets = [0, 0, 0, 0], sizes = [7, 4, 32, 64], strides = [1, 1, 1, 1] : tensor<7x4x32x64xf32> -> !iree_tensor_ext.dispatch.tensor<writeonly:tensor<7x4x32x64xf32>>
     return
   }
 }

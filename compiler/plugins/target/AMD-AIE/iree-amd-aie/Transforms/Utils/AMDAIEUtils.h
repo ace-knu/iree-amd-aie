@@ -318,13 +318,20 @@ struct ConvTiling {
 /// its own double-buffered core tile. With `convUKernel` the core tile is
 /// whole conv ukernel micro-tiles (`isConvUKernelTile`) when any such tiling
 /// fits; otherwise the constraint is dropped and the core runs scalar loops.
+/// The ukernel's operand layout (channels cut into groups of kConvUKernelIC,
+/// see `AMDAIELowerToUKernels`) is made by the L2 -> L1 DMA, whose core-side
+/// BD then counts the input tile's pixels (when the chunk is more than one
+/// group) and the filter's (kh, kw, group)s in one dim each; a tiling whose
+/// counts exceed `coreDmaMaxWrap` (the core tile DMA's wrap limit, which
+/// holds for all three dims of its BD) is skipped.
 FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
                                        const ConvDims &dims, int64_t bytesIn,
                                        int64_t bytesFilter, int64_t bytesOut,
                                        int64_t numRows, int64_t numCols,
                                        int64_t l1Limit,
                                        int64_t bytesEpilogue = 0,
-                                       bool convUKernel = false);
+                                       bool convUKernel = false,
+                                       int64_t coreDmaMaxWrap = 255);
 
 /// Loop-dimension structure of a 2-D max pooling `linalg.generic` in a
 /// channels-last-like layout: the output indexing map is the identity over the

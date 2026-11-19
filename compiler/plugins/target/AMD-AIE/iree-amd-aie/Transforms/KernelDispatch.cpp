@@ -840,11 +840,15 @@ static LogicalResult setRootConfigForConvPipeline(
   bool wantUKernel = hasConvUKernel(deviceModel.device, ukernelConfig,
                                     inElemType, filterElemType, outElemType);
   bool convUKernel = wantUKernel && dims.filterOcFirst;
+  FailureOr<uint16_t> coreDmaMaxWrap = deviceModel.getDmaBdProp<uint16_t>(
+      AMDAIETileType::AIETILE, 0, AMDAIEDmaBdProp::WrapMax);
+  if (failed(coreDmaMaxWrap))
+    return linalgOp.emitOpError("no core tile DMA wrap limit for the device");
   FailureOr<ConvTiling> tiling = chooseConvTiling(
       bounds, dims, bytesOf(linalgOp.getDpsInputOperand(0)->get()),
       bytesOf(linalgOp.getDpsInputOperand(1)->get()),
       bytesOf(linalgOp.getDpsInitOperand(0)->get()), numRows, numCols,
-      l1Limit, bytesEpilogue, convUKernel);
+      l1Limit, bytesEpilogue, convUKernel, *coreDmaMaxWrap);
   if (failed(tiling)) {
     return linalgOp.emitOpError("no native conv tiling fits in ")
            << l1Limit << " bytes of core memory";

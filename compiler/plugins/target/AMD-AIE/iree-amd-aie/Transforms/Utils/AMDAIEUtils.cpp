@@ -1188,7 +1188,8 @@ static int64_t alignedCoreBufferBytes(int64_t nBytes) {
 static FailureOr<ConvTiling> chooseConvTilingImpl(
     ArrayRef<int64_t> bounds, const ConvDims &dims, int64_t bytesIn,
     int64_t bytesFilter, int64_t bytesOut, int64_t numRows, int64_t numCols,
-    int64_t l1Limit, int64_t bytesEpilogue, bool convUKernel);
+    int64_t l1Limit, int64_t bytesEpilogue, bool convUKernel,
+    int64_t coreDmaMaxWrap);
 
 FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
                                        const ConvDims &dims, int64_t bytesIn,
@@ -1196,24 +1197,26 @@ FailureOr<ConvTiling> chooseConvTiling(ArrayRef<int64_t> bounds,
                                        int64_t numRows, int64_t numCols,
                                        int64_t l1Limit,
                                        int64_t bytesEpilogue,
-                                       bool convUKernel) {
+                                       bool convUKernel,
+                                       int64_t coreDmaMaxWrap) {
   if (convUKernel) {
     FailureOr<ConvTiling> t =
         chooseConvTilingImpl(bounds, dims, bytesIn, bytesFilter, bytesOut,
                              numRows, numCols, l1Limit, bytesEpilogue,
-                             /*convUKernel=*/true);
+                             /*convUKernel=*/true, coreDmaMaxWrap);
     if (succeeded(t)) return t;
   }
   return chooseConvTilingImpl(bounds, dims, bytesIn, bytesFilter, bytesOut,
                               numRows, numCols, l1Limit, bytesEpilogue,
-                              /*convUKernel=*/false);
+                              /*convUKernel=*/false, coreDmaMaxWrap);
 }
 
 /// `chooseConvTiling` with the conv ukernel's tile constraint on or off.
 static FailureOr<ConvTiling> chooseConvTilingImpl(
     ArrayRef<int64_t> bounds, const ConvDims &dims, int64_t bytesIn,
     int64_t bytesFilter, int64_t bytesOut, int64_t numRows, int64_t numCols,
-    int64_t l1Limit, int64_t bytesEpilogue, bool convUKernel) {
+    int64_t l1Limit, int64_t bytesEpilogue, bool convUKernel,
+    int64_t coreDmaMaxWrap) {
   int64_t N = dims.n ? bounds[*dims.n] : 1;
   int64_t OH = bounds[dims.oh], OW = bounds[dims.ow], OC = bounds[dims.oc];
   int64_t KH = bounds[dims.kh], KW = bounds[dims.kw], IC = bounds[dims.ic];
@@ -1307,6 +1310,17 @@ static FailureOr<ConvTiling> chooseConvTilingImpl(
             if (icTile % std::min<int64_t>(8, IC)) continue;
             if (convUKernel && !isConvUKernelTile(owTile, ocTile, icTile))
               continue;
+            // The DMA writing the ukernel's layout (channel groups outermost
+            // in L1) counts the input tile's pixels in one BD dim when the
+            // chunk has more than one group, and the filter's
+            // (kh, kw, group)s in another (see `chooseConvTiling`).
+            if (convUKernel) {
+              int64_t groups = icTile / kConvUKernelIC;
+              int64_t pixels = (ohTile + KH - 1) * (owTile + KW - 1);
+              if ((groups > 1 && pixels > coreDmaMaxWrap) ||
+                  KH * KW * groups > coreDmaMaxWrap)
+                continue;
+            }
             int64_t in = alignedCoreBufferBytes(
                 (ohTile + KH - 1) * (owTile + KW - 1) * icTile * bytesIn);
             int64_t filter =
