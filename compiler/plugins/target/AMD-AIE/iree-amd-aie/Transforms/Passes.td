@@ -123,6 +123,13 @@ def AMDAIEFoldBiasIntoContractionDispatches :
       "mlir::iree_compiler::AMDAIE::createAMDAIEFoldBiasIntoContractionDispatchesPass()";
 }
 
+def AMDAIEExpandVecmatDispatches :
+    Pass<"iree-amdaie-expand-vecmat-dispatches", "ModuleOp"> {
+  let summary = "Give a 1-D vector-matrix product dispatched to the NPU (a conv with a 1x1 output whose window covers its input, after IREE folded its unit dims) its unit M dim back at the Flow dispatch boundary, so it is the [1, K] x [N, K] matmul the GEMV pipeline takes.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEExpandVecmatDispatchesPass()";
+}
+
 def AMDAIESplitOutputTransposeDispatches :
     Pass<"iree-amdaie-split-output-transpose-dispatches", "ModuleOp"> {
   let summary = "Move the output transpose fused into NPU contraction and conv dispatches (an elementwise consumer whose output map permutes the contraction result, as the channels-last conv's NHWC -> NCHW) out to a host relayout dispatch at the Flow dispatch boundary, so the dispatch stores the contraction's own layout.";

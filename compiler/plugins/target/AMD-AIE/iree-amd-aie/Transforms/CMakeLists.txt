@@ -82,6 +82,7 @@ iree_cc_library(
     "AMDAIEDmaComposition.cpp"
     "AMDAIEDmaLoopSubsumption.cpp"
     "AMDAIEDmaToCircularDma.cpp"
+    "AMDAIEExpandVecmatDispatches.cpp"
     "AMDAIEFlattenLogicalObjectFifo.cpp"
     "AMDAIELinalgFunctionOutlining.cpp"
     "AMDAIEFoldBiasIntoContractionDispatches.cpp"
