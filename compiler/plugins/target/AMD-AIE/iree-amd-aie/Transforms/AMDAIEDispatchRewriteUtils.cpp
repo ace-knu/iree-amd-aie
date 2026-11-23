@@ -110,7 +110,8 @@ int firstFreeHelperIndex(ModuleOp module) {
     for (StringRef prefix :
          {"pad_executable_", "crop_executable_", "concat_executable_",
           "halo_executable_", "insert_executable_", "filter_executable_",
-          "relayout_executable_", "bias_executable_", "results_executable_",
+          "relayout_executable_", "bias_executable_", "residual_executable_",
+          "results_executable_",
           "__padded_constant_",
           "__bias_folded_weight_", "__conv_fhwc_weight_",
           "__relaid_constant_"}) {

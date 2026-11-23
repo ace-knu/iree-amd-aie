@@ -144,6 +144,10 @@ std::unique_ptr<Pass> createAMDAIESplitOutputTransposeDispatchesPass();
 /// host dispatches at the Flow dispatch boundary.
 std::unique_ptr<Pass> createAMDAIESplitEpilogueResultsDispatchesPass();
 
+/// Create a pass that moves the residual add fused into NPU contraction and
+/// conv dispatches out to a host dispatch at the Flow dispatch boundary.
+std::unique_ptr<Pass> createAMDAIESplitResidualDispatchesPass();
+
 /// Create a pass rewriting the conv of NPU native conv dispatches into the
 /// form the native conv pipeline takes.
 std::unique_ptr<Pass> createAMDAIENormalizeConvDispatchesPass();

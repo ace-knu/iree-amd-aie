@@ -144,6 +144,13 @@ def AMDAIESplitEpilogueResultsDispatches :
       "mlir::iree_compiler::AMDAIE::createAMDAIESplitEpilogueResultsDispatchesPass()";
 }
 
+def AMDAIESplitResidualDispatches :
+    Pass<"iree-amdaie-split-residual-dispatches", "ModuleOp"> {
+  let summary = "Move the residual add fused into NPU contraction and conv dispatches (an elementwise consumer that also reads a second full-size tensor, as a ResNet skip connection) out to a host dispatch at the Flow dispatch boundary: the dispatch keeps the epilogue ops that do not depend on the residual (a bias add, for the bias fold) and stores their result.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIESplitResidualDispatchesPass()";
+}
+
 def AMDAIENormalizeConvDispatches :
     Pass<"iree-amdaie-normalize-conv-dispatches", "ModuleOp"> {
   let summary = "Rewrite the conv of NPU native conv dispatches into the form the native conv pipeline takes at the Flow dispatch boundary (unit window loops IREE folded away put back, the filter relaid out to FHWC, a named conv generalized).";

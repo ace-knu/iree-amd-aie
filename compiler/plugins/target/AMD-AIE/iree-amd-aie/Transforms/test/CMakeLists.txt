@@ -116,6 +116,7 @@ iree_lit_test_suite(
     "split_logicalobjfifos.mlir"
     "split_logicalobjfifos_for_connection_reuse.mlir"
     "split_output_transpose_dispatches.mlir"
+    "split_residual_dispatches.mlir"
     "temporary_alloc_bufferization.mlir"
     "tile_and_fuse_using_scf_for.mlir"
     "tile_and_fuse_matmul_using_scf_forall.mlir"

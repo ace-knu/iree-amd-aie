@@ -127,6 +127,13 @@ struct AMDAIESession
     // epilogue with identity maps. No-op without such a dispatch.
     passManager.addPass(
         AMDAIE::createAMDAIESplitOutputTransposeDispatchesPass());
+    // An NPU contraction or conv dispatch whose epilogue also reads a second
+    // full-size tensor (a residual add, `Conv -> Add(skip) -> Relu`) keeps the
+    // part of its epilogue before the add (the bias add, for the fold below)
+    // and a host dispatch does the add and what follows it, since the NPU
+    // pipelines take an epilogue of the accumulator alone. No-op without such
+    // a dispatch.
+    passManager.addPass(AMDAIE::createAMDAIESplitResidualDispatchesPass());
     // A 1-D vector-matrix product on the NPU (a conv with a 1x1 output whose
     // window covers its input, unit dims folded by IREE) gets its unit M dim
     // back, so it is the [1, K] x [N, K] matmul the GEMV pipeline takes (and
