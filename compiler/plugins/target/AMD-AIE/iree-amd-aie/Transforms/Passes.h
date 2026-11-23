@@ -139,6 +139,11 @@ std::unique_ptr<Pass> createAMDAIEExpandVecmatDispatchesPass();
 /// conv dispatches out to a host relayout dispatch.
 std::unique_ptr<Pass> createAMDAIESplitOutputTransposeDispatchesPass();
 
+/// Create a pass that moves the extra results of NPU contraction and conv
+/// dispatch epilogues (one per element type of a fanned-out activation) out to
+/// host dispatches at the Flow dispatch boundary.
+std::unique_ptr<Pass> createAMDAIESplitEpilogueResultsDispatchesPass();
+
 /// Create a pass rewriting the conv of NPU native conv dispatches into the
 /// form the native conv pipeline takes.
 std::unique_ptr<Pass> createAMDAIENormalizeConvDispatchesPass();

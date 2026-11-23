@@ -113,6 +113,13 @@ struct AMDAIESession
     placementOptions.acceleratePooling = options.acceleratePooling;
     passManager.addPass(
         AMDAIE::createAMDAIEAssignDeviceAffinitiesPass(placementOptions));
+    // An NPU contraction or conv dispatch whose epilogue has several results
+    // (an activation read in two element types: f32 and its bf16 truncf, as a
+    // ResNet block input feeding both branches) stores the one the others are
+    // computed from, and host dispatches compute the others, since the NPU
+    // pipelines write one output. No-op without such a dispatch.
+    passManager.addPass(
+        AMDAIE::createAMDAIESplitEpilogueResultsDispatchesPass());
     // An NPU contraction or conv dispatch whose result IREE stores transposed
     // (the channels-last conv's NHWC -> NCHW fused into its epilogue, when the
     // conv's result is the graph's) stores its own layout instead, and a host

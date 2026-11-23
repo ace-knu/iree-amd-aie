@@ -137,6 +137,13 @@ def AMDAIESplitOutputTransposeDispatches :
       "mlir::iree_compiler::AMDAIE::createAMDAIESplitOutputTransposeDispatchesPass()";
 }
 
+def AMDAIESplitEpilogueResultsDispatches :
+    Pass<"iree-amdaie-split-epilogue-results-dispatches", "ModuleOp"> {
+  let summary = "Keep one result of a multi-result epilogue fused into NPU contraction and conv dispatches (as IREE makes for an activation read in two element types, f32 and a bf16 truncf) and recompute the others from it in host dispatches at the Flow dispatch boundary, so the dispatch stores one output.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIESplitEpilogueResultsDispatchesPass()";
+}
+
 def AMDAIENormalizeConvDispatches :
     Pass<"iree-amdaie-normalize-conv-dispatches", "ModuleOp"> {
   let summary = "Rewrite the conv of NPU native conv dispatches into the form the native conv pipeline takes at the Flow dispatch boundary (unit window loops IREE folded away put back, the filter relaid out to FHWC, a named conv generalized).";
