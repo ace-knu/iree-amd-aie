@@ -29,7 +29,7 @@
 	url = https://github.com/ace-knu/iree.git
   shallow = true
   ignore = dirty
-	branch = amd-aie-flow-hook
+	branch = root-based-placement
 [submodule "third_party/aie_api"]
 	path = third_party/aie_api
 	url = https://github.com/Xilinx/aie_api.git

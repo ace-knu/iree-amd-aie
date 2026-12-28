@@ -4,7 +4,78 @@ git HEAD 대비 **모든 변경**을 한곳에 모은 장부다. 소스(플러�
 
 - 첫 판: 2026-10-20 세션 1 챕터 01 (`docs/2026-10-20/1_변경장부_명세_커밋준비/01_변경_장부/`)
 - 주제별 명세: `docs/specs/` (아래 "명세" 열의 S1~S12. S6·S10은 dev 통합 때 삭제)
-- **맨 위 절은 Vulkan semaphore 호스트 쪽 값 단조 수정(2026-11-06, 브랜치 `fix/vulkan-semaphore-monotonic`, 통합 브랜치 기준)이다.** 그 아래로 링크 표 GPU → CPU true + 이를 가능하게 한 Vulkan 수정(2026-11-03·11-05)이 있고, 그다음이 Vulkan 완료 공개 전 해제 수정(2026-11-04 첫 판, 11-05 갱신)이다. 두 절은 함께 dev 통합 브랜치 `integrate/vulkan-order-link-true`(2026-11-05)로 들어간다.** 그 아래가 k+1 bias fold 통합(2026-10-30) 후 상태다. 그 다음은 dev-POOL 통합(2026-10-28), 3devices 통합(2026-10-25) 때 상태이고, 0~6절은 10/20 스냅숏이다.
+- **맨 위 절은 NPU 고정비 제거(2026-12-28, 브랜치 `root-based-placement`)이다.** 그 아래가 root 배정 + NPU 융합 + 백엔드 보강(2026-11-12, 브랜치 `rp-on-dev`, dev `f51ef857` 기준)이고, 그 아래가 Vulkan semaphore 호스트 쪽 값 단조 수정(2026-11-06, 브랜치 `fix/vulkan-semaphore-monotonic`, 통합 브랜치 기준)이다. 그 아래로 링크 표 GPU → CPU true + 이를 가능하게 한 Vulkan 수정(2026-11-03·11-05)이 있고, 그다음이 Vulkan 완료 공개 전 해제 수정(2026-11-04 첫 판, 11-05 갱신)이다. 두 절은 함께 dev 통합 브랜치 `integrate/vulkan-order-link-true`(2026-11-05)로 들어간다.** 그 아래가 k+1 bias fold 통합(2026-10-30) 후 상태다. 그 다음은 dev-POOL 통합(2026-10-28), 3devices 통합(2026-10-25) 때 상태이고, 0~6절은 10/20 스냅숏이다.
+
+## NPU 고정비 제거 + 벡터화 + root padding (2026-12-28, 브랜치 `root-based-placement`)
+
+- 기준: `rp-on-dev`(`db848898`) + `fixed-cost` 20 커밋. IREE fork 도 같은 이름의 브랜치(`e68b7f9ab`).
+- 배정 방법이 dev 와 달라 dev 에 합치지 않고 따로 유지한다.
+- 실행: `models/README.md`(`scripts/docker/run-model.sh`). 측정과 경위: `docs/2026-11-16_npu_fixed_cost_and_cost_function.md`.
+
+| 묶음 | 변경 | 켜는 법 |
+|---|---|---|
+| 런타임 | 같은 PDI 의 hw context 재사용, cmd_chain(ViT/VGG 출력이 틀려 쓰지 않음) | `--amdxdna_context_reuse=8` |
+| 배치 | 1 열 설계, PDI 병합, 비용 함수로 열 수 선택, 층별 상수를 코어 밖으로 | `--iree-amdaie-num-cols=1`, `-merge-pdis[-auto]`, `-cost-table`, `-lift-core-constants` |
+| 벡터화 | int8 재양자화, f32 epilogue, gelu ukernel, int8 GEMV | `--iree-amdaie-vectorize-requantization`, `-vectorize-float-epilogues`, `--ukernel all` |
+| 코어 | double buffer 를 실행 중 카운터로 선택 | `--iree-amdaie-dynamic-buffer-select` |
+| K-fold | 합쳐진 K 의 별도 pad 는 옵션으로(기본 꺼짐), 디스패치 안 pad(실험) | `-root-placement-fold-bias-standalone-pad`, `-in-dispatch` |
+| padding | 형성 전 root 의 M/N/K padding `AMDAIEPadRootContractions`(기본 꺼짐) | `--iree-amdaie-root-pad-axes=mnk` |
+
+- torch-mlir 의 maxpool int8 수정은 들어 있지 않다(VGG16 int8 에만 영향).
+
+## root 배정 + NPU 융합 + 백엔드 보강 — int8/bf16 BERT·ViT·VGG16 (2026-11-12, 브랜치 `rp-on-dev`)
+
+- 기준: dev `f51ef857`(fork `d79945b81`). 상위 18 커밋, fork 9 커밋(`rp-on-dev`). 로컬만, 아직 원격에 없음.
+- 경위: 로컬 세션 기록 `docs/2026-10-26_*` ~ `docs/2026-11-12_rp_on_dev_integration.md`. dev 와의 비교·선택지: `docs/2026-11-12_rp_vs_dev_comparison.md`.
+
+### 기준과 원칙
+- **장치를 dispatch 형성 전에 root 로 정한다**(`--root contraction`, 스크립트 기본). 그래야 융합이 장치를 안다.
+  - NPU root(그 자료형의 matmul 명령이 있는 contraction)는 elementwise 만, 코어 입력 DMA 채널(2) 안에서 흡수한다.
+  - 나머지는 CPU, IREE 기본 융합.
+- `--root off` 는 dev 동작 그대로(형성 뒤 contraction/conv 를 가속기에 round-robin).
+- 미들엔드 변경은 모델 무관한 규칙만. 백엔드는 "있어야 하는데 없던 lowering"만 채운다.
+- dev 와 같은 버그를 고친 것은 dev 쪽을 쓴다(consumer 별 lock 쌍, 전치 matmul 인식).
+
+### dev 기준으로 본 변경
+| 묶음 | 커밋(상위) | 변경 |
+|---|---|---|
+| IREE bump | `[3rdparty] Bump IREE` | fork: 형성 직전 plugin hook, root 장치로 융합, 장치 맞춤 producer 복제, CollapseDimensions 장치 표식 유지, parallel-dim reshape 이동(기본 off, `--root contraction` 이 켬), 장치 표식 pad 의 생산자 융합, pad 결과 타입 유지, 업스트림 `610a82fad`(quantized conv channels-last), quantized NCHW conv 이름 유지 |
+| 배정 | `Root placement` | `AMDAIEAnnotateRootDevices`(새), `AMDAIEAssignDeviceAffinities` 의 `use-root-annotations`, 옵션 `--iree-amdaie-root-placement[-npu-fusion]` |
+| 배정 | `Place a contraction on the NPU only if it has a matmul instruction` | f32 contraction 은 CPU |
+| 배정 | `Keep an NPU contraction dispatch within the core's input channels` | `AMDAIELimitFusedInputs`(새) |
+| K-fold | `Fold the bias of an NPU contraction into K` | `AMDAIEFoldBiasIntoReduction`(새): int8·f32·bf16/f16, residual 옆 bias, K 를 reduction tile 로 반올림, 활성 pad 는 생산자 dispatch 에 흡수 |
+| 백엔드 | batch matmul 판정, M/N 다중 루프 pack-peel, `aievec.shuffle` AIE2P | `KernelDispatch`, aievec |
+| 백엔드 | float min/max, `math.roundeven`, 초월함수 다항 근사, 정수 재양자화 | 새 패스 4 개(`AMDAIEExpandFloatMinMax`, `AMDAIEExpandRoundEven`, `AMDAIEApproximateMathFunctions`, `AMDAIEIntegerRequantization`) |
+| 백엔드 | `Promote the dispatch result to shared memory` | L2 출력 배정을 dispatch 결과 값 기준으로(`BufferizeOperand::DispatchResult`), AIR 은 그대로 |
+| 백엔드 | `Pad any contraction dispatch and its elementwise epilogue chain` | dev 의 pad 패스에 찾기만 일반화(map 기반 contraction + epilogue 사슬). 패딩 방법은 dev 그대로 |
+| 백엔드 | `npu4 matmul ukernel: a 1x1 kernel` | dev aie_api 커널에 1x1 추가, batch(rank 5/7) 수용, trunci 8x8 |
+| 백엔드 | `Keep integer M=1 matmuls off the GEMV pipeline` | `isGemvElementType`(float) — GEMV 에 정수 벡터화 경로가 없음 |
+| 임시 | `Option to keep convolutions f32 under bf16 demotion` | `--iree-amdaie-demote-convolutions` — fork 강등 패스의 stride 버그(업스트림 `1d34a283f`) 우회. ViT bf16 만 `=false` |
+| 스크립트 | `[scripts] Root placement by default` | `--root {contraction,off}`(기본 contraction, detach·reshape 이동 플래그 포함), 고정 플래그 2 개(스택 2 KB, transpose 전파), `--benchmark N` |
+
+### 검증 (2026-11-12, pmode 기록 없음)
+| 항목 | 결과 |
+|---|---|
+| ctest amd-aie(driver 제외) | 236/236 |
+| ctest amdxdna driver | 6/6 |
+| 회귀 v10 | 수동 28/28·자동 28/28, 2회 |
+| BERT int8 | 280 ms, NPU 96/CPU 88, 출력이 11/10(옛 기준) 과 바이트 동일 |
+| BERT bf16 | 269 ms, 96/126, fp32 대비 corr 0.99935 |
+| ViT int8 | 635 ms, 96/307, corr 0.99344, top-1, 11/10 출력과 바이트 동일 |
+| ViT bf16 | 544 ms, 97/308, corr 0.99988, top-1 (`--iree-amdaie-demote-convolutions=false`) |
+| VGG16 int8 | 127 ms, 16/55, CPU int8 과 corr 1.00000·maxabs 0 |
+| VGG16 bf16 | 104 ms, 16/49, corr 0.99994, top-1 |
+- ms 는 `iree-benchmark-module` 5 회 중앙값, 각 1 회 측정. 명령: `run-onnx.sh e2e <model> [--ukernel none --vectorize on | --numeric bf16] --benchmark 5`.
+
+### 알려진 제한
+- int8 M=1 FC 는 GEMV 대신 pack-peel(M 1 -> 32 패딩).
+- local_task CTS 3 개는 이 빌드에 vmvx 로더가 없어 실패(dev 와 무관한 빌드 구성).
+- 새 체크아웃은 `git submodule update --init` 로 `third_party/aie_api`(dev 신규)를 받아야 bf16 ukernel 이 컴파일된다.
+
+### 남은 일
+- K-fold 두 패스(우리 형성 전 / dev Flow) 정책 합의.
+- fork 에 업스트림 강등 수정 12 줄을 넣고 `--iree-amdaie-demote-convolutions` 삭제.
+- GEMV 정수 경로.
 
 ## Vulkan semaphore 호스트 쪽 값 단조 수정 — 드문 멈춤(P2) (2026-11-06, 브랜치 `fix/vulkan-semaphore-monotonic`)
 

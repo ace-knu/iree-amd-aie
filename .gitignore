@@ -135,6 +135,10 @@ artifacts/
 /models/*/*.vmfb
 /models/*/*.npy
 /models/vgg16/*.onnx
+/models/bert_base/*.onnx*
+/models/vit_base/*.onnx*
+!/models/bert_base/input_ids.npy
+!/models/vit_base/image.npy
 
 # The dev container uses HOME=/workspace (the repo root), so shell and git
 # config files land here.

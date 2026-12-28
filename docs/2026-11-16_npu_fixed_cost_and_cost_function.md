@@ -1,12 +1,31 @@
 ---
 date: 2026-11-16
 status: current
-topic: NPU 디스패치 고정비(PDI 재적재)를 없애는 4 단계, 열 수별 실행 시간 측정, 열 배치·PDI 묶음 비용 함수
+topic: NPU 디스패치 고정비(PDI 재적재)를 없애는 4 단계, 열 수별 실행 시간 측정, 열 배치·PDI 묶음 비용 함수, int8/bf16 epilogue 벡터화와 6 모델 최고 기록(~11/19)
 ---
 
 # NPU 고정비 제거와 열 배치 비용 함수 (11/16)
 
 브랜치 `fixed-cost` (커밋 `8713fb28`, `90060e1b`, `e6370c0f`, `2ee54f2d`). 측정은 npu4, bf16, batch 1.
+
+## 0. 지금까지 가장 빠른 값 (11/19 기준)
+
+`iree-benchmark-module` 10 회 중앙값, cmd_chain 없음. CPU 전용은 같은 numeric 설정을 `--devices local-host` 로.
+
+| 모델 | 지난주 (rp-on-dev) | **최고** | CPU 전용 | corr (CPU 기준) | 그 설정 | 절 |
+|---|---:|---:|---:|---|---|---|
+| BERT int8 | 279 ms | **17.8 ms** | 9.9~12.8 ms | 0.83199 | + int8 matmul ukernel(`--ukernel all`) + dynamic buffer select, standalone pad 끔 | 7.3, 7.7, `2026-11-19_bert_int8_dispatch_times.md` |
+| BERT bf16 | 271 ms | **29.1 ms** | 11.1 ms | 0.99911, top-1 | gelu ukernel(bf16) | 7.5 |
+| ViT int8 | 635 ms | **62.6 ms** | 105 ms | 0.98820, top-1 | + int8 matmul ukernel(`--ukernel all`) | 7.6 |
+| ViT bf16 | 544 ms | **108 ms** | 145 ms | 0.99973, top-1 | + f32 epilogue 벡터화 | 7.6 |
+| VGG16 int8 | 127 ms | **55.1 ms** | 62.9 ms | 1.00000, top-1 | `--ukernel all` + int8 GEMV + dynamic buffer select + maxpool 정수화, conv K-fold 끔 | 7.6, 7.7 |
+| VGG16 bf16 | 105 ms | **86.3 ms** | 75.2 ms | 0.99994, top-1 | 7.5 그대로 | 7.5 |
+
+- ViT 두 개와 VGG int8 은 이제 CPU 전용보다 빠르다. BERT(S=32)는 디스패치당 고정 비용(약 0.1 ms)에 묻혀 아직 느리다.
+- BERT int8 CPU 전용은 11/18 9.9 ms, 11/19 같은 빌드 설정(`--ukernel all`)으로 12.8 ms. 연산별 표는 위 별도 문서.
+- BERT bf16 과 VGG bf16 은 11/18 저녁 이후 변경(f32 epilogue 벡터화, int8 GEMV, dynamic buffer select)으로 다시 재지
+  않았다. 최종 설정으로 6 개를 한 번에 다시 재는 것이 남은 일(8 절).
+- cmd_chain 을 켜면 BERT int8 19.0 / bf16 25.8 ms 지만 VGG/ViT int8 출력이 틀려(7.4) 표에 넣지 않았다.
 
 ## 1. 출발점: 디스패치당 약 2 ms
 
@@ -288,8 +307,102 @@ FC1 에 붙여 NPU(`--epilogue elementwise`). 공통: 1 열 + 자동 계획/합�
 - ViT bf16 의 patch embedding conv 는 강등 버그 우회(`--iree-amdaie-demote-convolutions=false`)로 CPU f32.
   포크 `DemoteContractionInputs.cpp:90` 은 아직 `getPrunedAttributeList`(업스트림 수정 `1d34a283f` 미반영).
 
+## 7.6 ViT / VGG 의 NPU 연산 자체 (11/18 저녁)
+
+BERT 와 달리 ViT, VGG 는 디스패치가 커서 고정 비용이 아니라 NPU 위 연산이 느렸다(trace, cmd_chain 없음).
+
+- ViT bf16: 층마다 QK^T 가 8.1 ms(Q/K/V 는 0.8 ms). epilogue 가 attention scale 곱(f32 -> f32, truncf 아님)이라
+  벡터화되지 않고 688K 원소를 스칼라 소프트 float 곱으로 돈다. 12 층 약 97 ms, NPU 시간의 절반 이상.
+- ViT int8: 같은 모양에서 int8 matmul 이 bf16 보다 3 배 느렸다(Q 2.7 vs 0.8 ms). int8 은 `--ukernel none`(생성 코드),
+  bf16 은 ukernel. BERT(M=32)에서는 고정 비용에 묻혀 안 보였다.
+- VGG int8: FC1(1x4096x25088, 가중치 100 MB)이 혼자 31~32 ms. int8 matvec ukernel 이 없어 M=1 을 32 로 채워 matmul 로 돈다.
+
+고친 것(모두 모델 무관):
+
+| 변경 | 커밋 | 내용 |
+|---|---|---|
+| f32 epilogue 벡터화 | `e209249f` | `--iree-amdaie-vectorize-float-epilogues`. 본문이 f32 곱/덧셈/뺄셈(+ 끝 truncf)인 epilogue 를 벡터로: f32 곱은 bf16 3 조각 x 9 MAC, 덧셈/뺄셈은 fp32 누산기, bf16 변환 RNE. 패스 이름 `AMDAIEVectorizeEpilogues`(재양자화와 같은 패스). 단독 검증: f32 scale 은 비트 동일, 곱+덧셈 -> bf16 은 1 ulp 차이(기준 대비 오차는 더 작음) |
+| int8 matmul ukernel | (기존 템플릿) | int8 도 `--ukernel all`(matmul i8xi8->i32 + gelu) |
+| int8 GEMV | `98086de9` | `matvec.cc` 에 int8 커널(4 행이 b 조각 공유, 64-lane i32 누산 후 한 번 합침). int8xint8->i32 M=1 은 matvec ukernel 이 켜졌을 때만 GEMV 파이프라인(없으면 정수 벡터 경로가 없어 예전 경로) |
+| 재양자화 + ReLU 벡터화 | `f34e1545` | `matchRequant` 가 하한 0 clamp(ReLU) 를 받는다. srs 뒤 벡터 max. 단독 테스트 0 / 24576 불일치 |
+
+| 모델 | 7.5 | 변경 후 | CPU 전용 | corr |
+|---|---:|---:|---:|---|
+| ViT bf16 (+ f32 epilogue) | 206 ms | **108 ms** | 145 ms | 0.99973 (QK^T 8.1 -> 0.6 ms) |
+| ViT int8 (+ `--ukernel all`) | 243 ms | **62.6 ms** | 105 ms | 0.98820, top-1 |
+| VGG int8 (+ `--ukernel all`) | 116 ms | 87.2 ms | 62.9 ms | 1.00000 (conv 예: 8.5 -> 3.1, 6.4 -> 0.9 ms) |
+| VGG int8 (+ int8 GEMV) | | **56.5 ms** | 62.9 ms | 1.00000 (FC1 31.2 -> 5.7 ms, CPU 디스패치 55 -> 50) |
+
+- CPU 디스패치가 5 개 준 것은 FC 의 M 1 -> 32 pad/crop 디스패치가 없어져서다.
+- ViT 가 CPU 보다 빠른 이유: 디스패치 하나의 일이 커서(Q 프로젝션 116 M MAC, BERT S=32 는 20 M) 고정 비용 비중이 작다.
+
+## 7.7 VGG int8 conv epilogue 를 NPU 로: K-fold, dynamic buffer select, maxpool 정수화 (11/18 밤 ~ 11/19)
+
+VGG int8 conv 뒤 `acc + bias(i32) -> 재양자화 -> ReLU` 는 입력이 3 개(활성값, 가중치, bias)라 코어 입력 DMA 채널(2)을
+넘어 `AMDAIELimitFusedInputs` 가 CPU 로 뗀다. bias 를 K 로 접어(입력 2 개) epilogue 를 NPU 로 가져오려 했다.
+
+### 7.7.1 바꾼 것
+
+| 변경 | 커밋 | 내용 |
+|---|---|---|
+| dynamic buffer select | `6a7a6f6f` | `--iree-amdaie-dynamic-buffer-select`. objFifo 마다 코어 타일에 4 바이트 카운터 버퍼를 두고, acquire 마다 카운터로 핑퐁 버퍼를 select 해 0->1->0 으로 넘긴다. `coreLoopUnroll`(lcm 만큼 펼침)과 무한 루프 안 depth 루프를 하지 않는다(`AMDAIEAcquireReleaseToUseLock`, `AMDAIEInsertInfiniteLoopAroundCoreBlock` 의 `depth-loop`). 팀원 발표의 방식과 같고, 그쪽 코드가 들어오면 교체 |
+| conv K-fold 확장 | `a3e95899` | `AMDAIEFoldBiasIntoReduction` 이 누적값 단위 i32 bias(`acc + bias`, 근사 없음)를 접는다. im2col 처럼 합쳐진 K 는 합친 뒤 별도 ones-pad 디스패치(gylee `3bad9591` 결론: im2col 안에서 pad 하면 CPU im2col 이 3 배 느림) |
+| 재양자화 사슬 합치기 (A) | `e2882020` | `matchRequant` 가 연속 재양자화(Q(s1) -> ReLU -> DQ(s1) -> Q(s2))의 scale 을 곱해 하나로. 뒤 단계 scale >= 1 일 때만(앞 clamp 가 뒤 clamp 에 덮여 달라지는 것은 반올림 횟수뿐), 아니면 스칼라로 남김. 반올림 한 번 줄어드는 오차는 받아들이기로 한 것 |
+| maxpool 정수화 (B) | 커밋 안 함(torch-mlir 로컬) | `FuseQuantizedOps.cpp` 에 `AtenMaxPool2dOp` 를 ReLU 와 같은 방식으로 추가(+10 줄): 입력 DQ 를 흡수(`QuantizeOperandsPastCommutingOps`), 출력에 입력 qparam(`QuantizeResultLikeOperand`). 양수 scale 의 DQ 는 max 와 순서를 바꿔도 같다. int8 maxpool lowering 은 이미 있음(`Pooling.cpp:703`, signed min 초기값) |
+
+dynamic buffer select 를 만든 이유: K-fold 를 켜면 가장 큰 conv 설계(12544x128x1184)의 코어 프로그램이 17,984 B 로
+16 KB 를 넘었다(펼친 lock 연산 4,353 개 + epilogue). dynamic 으로 약 5 KB. 작은 matmul 4 종(ukernel 유무 x ReLU 유무)에서
+static 과 출력 바이트 동일, VGG int8 fold 없이 55.6 ms(static 56.5 ms)라 선택 비용은 없다.
+
+### 7.7.2 왜 conv 출력이 f32 였나 (QDQ 모델 구조)
+
+torch-mlir `FuseQuantizedOps` 는 DQ 를 흡수해 정수화하는 대상이 conv, matmul, mm, relu 뿐이었다.
+
+| fold 된 conv | 개수 | 그래프 | NPU epilogue |
+|---|---:|---|---|
+| maxpool 앞 (dispatch_6, 14, 26, 38, 50) | 5 | conv -> Q(s1) -> ReLU -> DQ -> MaxPool(f32) -> Q | DQ 까지 붙어 f32 출력(i8 의 4 배), 스칼라 |
+| 그 외 (dispatch_10, 18, 22, 30, 34, 42, 46) | 7 | conv -> Q(s1) -> ReLU -> DQ(s1) -> Q(s2) | 재양자화 2 번(s1 0.2365, s2 0.1852 등), 스칼라 |
+
+- 디스패치 형성은 elementwise 를 생산자(conv) 쪽에 붙이고, pool 은 윈도우 재계산 때문에 생산자를 흡수하지 않는다.
+  그래서 maxpool 앞 DQ 가 conv 에 붙었다. fold 전에도 CPU 의 bias+Q+ReLU+DQ 디스패치가 f32 를 만들고 있었다.
+- B 는 이 DQ 를 maxpool 이 흡수하게 해서 conv 출력을 i8 로 만든다. A 는 7 개를 기존 단일 재양자화 벡터 경로에 태운다.
+
+### 7.7.3 결과
+
+| 디스패치 | fold + dynamic | + A | + A + B |
+|---|---:|---:|---:|
+| dispatch_6 (maxpool 앞) | 25 ms | 25.5 | **3.7** |
+| dispatch_14 (maxpool 앞) | | 9.3 | **4.1** |
+| dispatch_26 / 38 / 50 (maxpool 앞) | | 5.7 / 4.0 / 2.0 | **1.0 / 0.7 / 0.3** |
+| dispatch_10 (이중 재양자화) | 10.1 | **2.2** | |
+| dispatch_18 / 30 (이중 재양자화) | 5.5 / 3.7 | **1.5 / 1.6** | |
+
+| VGG int8 (`--ukernel all`, int8 GEMV, 재양자화 벡터화) | exec | NPU | CPU | corr |
+|---|---:|---:|---:|---|
+| static, fold 없음 (7.6) | 56.5 ms | | | 1.00000 |
+| dynamic, fold 없음 | 55.6 ms | 33 ms | 14 ms | 1.00000 |
+| **dynamic, fold 없음 + B** | **55.1 ms** | 32 ms | 15 ms | 1.00000, maxabs 0 |
+| dynamic + fold | 124 ms | 91 ms | | 1.00000 |
+| dynamic + fold + A | 107 ms | 73 ms | 22 ms | 0.99941, maxabs 0.26 |
+| dynamic + fold + A + B | 67.0 ms | 35 ms | 22 ms | 0.99927, maxabs 0.26, top-1 |
+
+- B 만으로는 출력이 바뀌지 않는다(corr 1.00000, maxabs 0). max 와 DQ 가 교환되기 때문.
+- **지금 형태의 conv K-fold 는 손해다.** fold 로 없앤 CPU 재양자화는 합쳐 2~3 ms 인데,
+  - ones-pad 디스패치가 CPU 에서 im2col 결과 전체를 다시 복사한다(첫 conv 2.7 ms, 합쳐 약 7 ms). CPU 14 -> 22 ms.
+  - pool 바로 뒤 conv 들은 NPU 시간이 1.5~3 배(예: 1.05 -> 2.2 ms). K 증가 탓으로 보이나 확인하지 않았다.
+  - K 반올림을 32 -> 128 로 바꿔 봤으나 차이 없음(되돌림). 디스패치별 시간에는 PDI 재적재가 섞여 같은 모양도 다르게 나온다.
+- 그래서 VGG int8 최고 값은 fold 없이 B 만 켠 55.1 ms. 실행: `--iree-amdaie-root-placement-fold-bias=false`.
+- A, B, dynamic buffer select 는 모델 무관하게 쓸모가 있어 유지한다. B 는 torch-mlir 서브모듈(업스트림
+  `iree-org/torch-mlir`)이라 push 불가. 예전 `aten.bmm` int8 패치(`bert-onnx` 브랜치 `patches/third_party/` + `apply.sh`)와
+  같은 방식으로 저장소에 넣을 예정.
+
 ## 8. 남은 것
 
+- 합쳐진 K(im2col conv, BERT 출력 투영의 헤드 합침)의 별도 pad K-fold 를 끄는 `standalone-pad` 옵션(기본 꺼짐)을 커밋하고
+  VGG int8 을 다시 재기(FC fold 는 유지됨). `a3e95899` 는 BERT 출력 투영에도 걸려 BERT int8 을 약 1.2~1.6 ms 느리게 했다.
+- maxpool 정수화(B)를 패치 파일 + `apply.sh` 로 저장소에 넣기.
+- 6 조합을 최종 설정(f32 epilogue 벡터화, `--ukernel all`, int8 GEMV, dynamic buffer select, B)으로 다시 재기.
+- cmd_chain 이 VGG/ViT int8, VGG bf16 출력을 틀리게 하는 버그(7.4).
 - (나중에 고려) bias 를 K 로 접지 않고 scale 처럼 명령열(txn)로 코어 데이터 메모리에 쓰기.
   장점: K/MAC 그대로, 재양자화 왕복을 생략하는 근사가 없음, bias 크기와 무관하게 설계 공유.
   비용: bias 는 N 개(i32, FC1 12 KB, 프로젝션 3 KB)라 코어별로 맡은 N 구간만 써야 하고(데이터 메모리 여유 약 15 KB),

@@ -37,6 +37,9 @@ listed order. The GPU supports `--numeric f32` only.
 ./scripts/docker/run-onnx.sh e2e models/vgg16/vgg16-12.onnx --devices local-host,amdxdna-npu4,vulkan-gfx1150
 ```
 
+BERT-base and ViT-B/16 at their fastest settings: `scripts/docker/run-model.sh`,
+see [`models/README.md`](../../models/README.md).
+
 Prerequisites: the build (`scripts/build/configure.sh`, `scripts/build/build.sh`)
 and, for large models such as VGG, the host settings in
 [`models/vgg16/README.md`](../../models/vgg16/README.md) section 2.
