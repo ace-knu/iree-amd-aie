@@ -83,10 +83,7 @@ static int64_t roundUpToMultiple(int64_t value, int64_t multiple) {
   return ((value + multiple - 1) / multiple) * multiple;
 }
 
-/// Tile multiples a matmul's M, N, K must be padded up to on a given target.
-struct PaddingMultiples {
-  int64_t m, n, k;
-};
+}  // namespace
 
 /// Computes the M/N/K pad multiples for `target` and the matmul element types,
 /// entirely from the device info tables (no hardcoded geometry): M/N from the
@@ -104,7 +101,7 @@ struct PaddingMultiples {
 /// the tile is lowered to it, or of the full GEMV K tile (`kGemvKTile`) once K
 /// reaches it: KernelDispatch picks that tile only for a K it divides. Returns
 /// nullopt if `target` is not a recognized amd-aie target.
-static std::optional<PaddingMultiples> getPaddingMultiples(
+std::optional<PaddingMultiples> getPaddingMultiples(
     IREE::HAL::ExecutableTargetAttr target, int64_t m, int64_t k,
     Type lhsElemType, Type rhsElemType, Type accElemType, bool transposeB,
     bool gemvCandidate) {
@@ -154,6 +151,8 @@ static std::optional<PaddingMultiples> getPaddingMultiples(
       /*n=*/*numCols * perCore * (*instr)[1],
       /*k=*/getPackPeelReductionTile(/*kPackScaleL1=*/1)};
 }
+
+namespace {
 
 /// A tensor input of an epilogue op other than the value coming down the chain.
 struct EpilogueInput {
@@ -394,38 +393,6 @@ static Value createCropDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
       /*argument_dims=*/ValueRange{}, /*tied_operands=*/ArrayAttr{});
   dispatchOp->setAttr("stream.affinity", hostAffinity);
   return dispatchOp.getResult(0);
-}
-
-/// Returns `attr` zero-padded at the high end of each dim to `dstShape`. Null
-/// if it is splat or its elements are not byte-sized.
-static DenseElementsAttr padWithZeros(DenseElementsAttr attr,
-                                      ArrayRef<int64_t> dstShape) {
-  auto type = cast<RankedTensorType>(attr.getType());
-  Type elemType = type.getElementType();
-  if (attr.isSplat() || type.getRank() == 0 || !elemType.isIntOrFloat() ||
-      elemType.getIntOrFloatBitWidth() % 8 != 0)
-    return {};
-  int64_t elemBytes = elemType.getIntOrFloatBitWidth() / 8;
-  ArrayRef<int64_t> srcShape = type.getShape();
-  int64_t rank = type.getRank();
-  int64_t rowBytes = srcShape.back() * elemBytes;
-  int64_t numRows = type.getNumElements() / srcShape.back();
-  // Zero bits are a zero of every int and float type; copy each innermost
-  // source row to its place in the larger result.
-  ArrayRef<char> src = attr.getRawData();
-  SmallVector<char> dst(ShapedType::getNumElements(dstShape) * elemBytes, 0);
-  for (int64_t r = 0; r < numRows; ++r) {
-    int64_t rem = r, dstRow = 0, stride = 1;
-    for (int64_t d = rank - 2; d >= 0; --d) {
-      dstRow += (rem % srcShape[d]) * stride;
-      rem /= srcShape[d];
-      stride *= dstShape[d];
-    }
-    llvm::copy(src.slice(r * rowBytes, rowBytes),
-               dst.begin() + dstRow * dstShape.back() * elemBytes);
-  }
-  return DenseElementsAttr::getFromRawBuffer(
-      RankedTensorType::get(dstShape, elemType), dst);
 }
 
 /// Returns `v` zero-padded to `dstShape` at compile time, as a load of a new

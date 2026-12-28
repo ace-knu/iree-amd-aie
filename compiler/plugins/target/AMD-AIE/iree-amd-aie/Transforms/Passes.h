@@ -139,11 +139,18 @@ std::unique_ptr<Pass> createAMDAIEVectorizeEpiloguesPass(
 /// Replace transcendental math ops with polynomial approximations.
 std::unique_ptr<Pass> createAMDAIEApproximateMathFunctionsPass();
 
-std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass();
+std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass(
+    AMDAIEFoldBiasIntoReductionOptions options = {});
 
 /// Keep the tensor inputs of an NPU contraction dispatch within the core
 /// tile's input DMA channels by not fusing the epilogue op that exceeds them.
 std::unique_ptr<Pass> createAMDAIELimitFusedInputsPass();
+
+/// Pad the M dim of NPU contraction roots before dispatch region formation, so
+/// the padding fuses into the producer's dispatch and the crop into the
+/// consumers' (no host pad / crop dispatch).
+std::unique_ptr<Pass> createAMDAIEPadRootContractionsPass(
+    AMDAIEPadRootContractionsOptions options = {});
 
 /// Create a pass that, before dispatch region formation, tags root-like ops
 /// with their kind and (for the selected kinds) the NPU affinity.
@@ -308,6 +315,13 @@ std::unique_ptr<Pass> createAMDAIEFuseConsumerIntoLoopPass(
 
 /// Create a pass to fuse the linalg.fill into the forall loops.
 std::unique_ptr<Pass> createAMDAIEFuseFillIntoForallPass();
+
+/// Create a pass to resolve the slices of a constant pad after peeling.
+std::unique_ptr<Pass> createAMDAIEResolvePadSlicesPass();
+
+/// Create a pass to move a constant pad dispatch into the NPU dispatches that
+/// read it.
+std::unique_ptr<Pass> createAMDAIESinkPadIntoDispatchesPass();
 
 /// Create pass to generate packet-flow routings for control packets entering or
 /// leaving each tile.

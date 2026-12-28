@@ -51,6 +51,19 @@ void growBinding(IRRewriter &rewriter, BlockArgument arg,
 /// handled, not just the plain RHS = [K, N] layout.
 unsigned operandDimForLoop(AffineMap map, unsigned loopDim);
 
+/// Tile multiples a matmul's M, N, K must be padded up to on a given target.
+struct PaddingMultiples {
+  int64_t m, n, k;
+};
+
+/// The M/N/K pad multiples of a matmul with these element types on `target`
+/// (AMDAIEPadContractionDispatches.cpp); nullopt if `target` is not a
+/// recognized amd-aie target. `gemvCandidate` allows the GEMV multiples.
+std::optional<PaddingMultiples> getPaddingMultiples(
+    IREE::HAL::ExecutableTargetAttr target, int64_t m, int64_t k,
+    Type lhsElemType, Type rhsElemType, Type accElemType, bool transposeB,
+    bool gemvCandidate);
+
 /// Returns a device affinity pinned to a host (non-amd-aie) device global, or
 /// null if none is declared. The padding dispatch runs here (the CPU), where
 /// the strided insert is trivially codegen-able.
@@ -87,6 +100,11 @@ Value createPaddingDispatch(IRRewriter &rewriter, ModuleOp module, Value v,
 /// `global` to that global if there is one. A weight read from an external
 /// parameter archive is not a compile-time constant here.
 DenseElementsAttr getConstantValue(Value v, IREE::Util::GlobalOp *global);
+
+/// Returns `attr` zero-padded at the high end of each dim to `dstShape`. Null
+/// if it is splat or its elements are not byte-sized.
+DenseElementsAttr padWithZeros(DenseElementsAttr attr,
+                               ArrayRef<int64_t> dstShape);
 
 /// Creates a private immutable global `name` holding `value`, which replaces
 /// the constant read from `source` (if any): the new global takes its default

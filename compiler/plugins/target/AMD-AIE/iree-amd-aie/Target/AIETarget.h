@@ -89,6 +89,15 @@ struct AMDAIEOptions {
   // With rootPlacement: fold the bias of an NPU contraction into K.
   // See AMDAIEFoldBiasIntoReduction.
   bool rootPlacementFoldBias{true};
+  // Also fold a K merged from several dims, padded by a dispatch of its own.
+  bool rootPlacementFoldBiasStandalonePad{false};
+  bool rootPlacementFoldBiasInDispatch{false};
+  int64_t rootPlacementFoldBiasInDispatchMinM{0};
+  std::string rootPadAxes;
+  bool rootPadReusePadded{false};
+  bool rootPadReuseZeroPadded{false};
+  int rootPadReuseLimit{-1};
+  bool rootPadRemarks{false};
   bool enableCoalescingLoops{false};
   bool enableCollapsingUnitDims{false};
   OutliningStrategy enableFunctionOutlining{OutliningStrategy::Balanced};
@@ -287,6 +296,64 @@ struct AMDAIEOptions {
             "reduction (K) dimension, so the dispatch reads two tensors "
             "(K-fold). For int8 this drops the requantize/dequantize round "
             "trip before the bias add. See AMDAIEFoldBiasIntoReduction."));
+
+    binder.opt<bool>(
+        "iree-amdaie-root-placement-fold-bias-standalone-pad",
+        rootPlacementFoldBiasStandalonePad, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-root-placement-fold-bias: also fold when K is "
+            "several dims merged by a collapse_shape (an im2col convolution), "
+            "padding the activation with a host dispatch of its own. Off by "
+            "default: that copy costs more than the fold saves."));
+
+    binder.opt<bool>(
+        "iree-amdaie-root-placement-fold-bias-in-dispatch",
+        rootPlacementFoldBiasInDispatch, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-root-placement-fold-bias: pad the activation "
+            "inside the NPU contraction dispatch (the padded K tile is filled "
+            "on the core) instead of in the producer's dispatch or a dispatch "
+            "of its own. Needs K to be a multiple of the reduction tile."));
+
+    binder.opt<int64_t>(
+        "iree-amdaie-root-placement-fold-bias-in-dispatch-min-m",
+        rootPlacementFoldBiasInDispatchMinM, llvm::cl::cat(category),
+        llvm::cl::desc("Experiment: in-dispatch K-fold only when M is at "
+                       "least this."));
+
+    binder.opt<std::string>(
+        "iree-amdaie-root-pad-axes", rootPadAxes, llvm::cl::cat(category),
+        llvm::cl::desc(
+            "With --iree-amdaie-root-placement: the dims (a subset of \"mnk\") "
+            "of an NPU contraction padded to the tile multiples before "
+            "dispatch region formation (AMDAIEPadRootContractions), with the "
+            "result cropped back to its logical shape; a root that needs "
+            "another dim padded is left to the Flow pad pass. Empty: off."));
+    binder.opt<bool>(
+        "iree-amdaie-root-pad-reuse-padded", rootPadReusePadded,
+        llvm::cl::cat(category),
+        llvm::cl::desc("With --iree-amdaie-root-pad-axes: read the padded "
+                       "tensor a crop comes from instead of copying the crop "
+                       "into a new padded tensor, for an operand grown along "
+                       "M / N only."));
+    binder.opt<bool>(
+        "iree-amdaie-root-pad-reuse-zero-padded", rootPadReuseZeroPadded,
+        llvm::cl::cat(category),
+        llvm::cl::desc("With --iree-amdaie-root-pad-axes: read the padded "
+                       "tensor a crop comes from when its padded part is "
+                       "provably zero, instead of copying the crop into a "
+                       "new zero-filled tensor."));
+    binder.opt<int>(
+        "iree-amdaie-root-pad-reuse-limit", rootPadReuseLimit,
+        llvm::cl::cat(category),
+        llvm::cl::desc("Experiment: reuse at most this many padded tensors "
+                       "(-1: no limit)."));
+    binder.opt<bool>(
+        "iree-amdaie-root-pad-remarks", rootPadRemarks,
+        llvm::cl::cat(category),
+        llvm::cl::desc("With --iree-amdaie-root-pad-axes: a remark per "
+                       "misaligned NPU contraction on how it was padded or "
+                       "why it was left to the Flow pad pass."));
 
     binder.opt<bool>(
         "iree-amd-aie-enable-chess-for-ukernel", useChessForUKernel,

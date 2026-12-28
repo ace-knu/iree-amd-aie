@@ -198,6 +198,23 @@ def AMDAIEFoldBiasIntoReduction :
   let summary = "Fold the per-output bias of an NPU contraction into its reduction (K) dimension (K-fold), so its dispatch reads two tensors instead of three; runs after AMDAIEAnnotateRootDevices.";
   let constructor =
       "mlir::iree_compiler::AMDAIE::createAMDAIEFoldBiasIntoReductionPass()";
+  let options = [
+    Option<"standalonePad", "standalone-pad", "bool", /*default=*/"false",
+      "Also fold when K is several dims merged by a collapse_shape (an im2col "
+      "convolution, attention heads merged before the output projection), "
+      "with the ones pad as a host dispatch of its own. Off: on VGG16 int8 "
+      "and BERT int8 the pad dispatches cost more than the fold saves.">,
+    Option<"inDispatchPad", "in-dispatch-pad", "bool", /*default=*/"false",
+      "Pad the activation right before the contraction, whatever produces it, "
+      "when its K is a multiple of the reduction tile: AMDAIESinkPadIntoDispatches "
+      "moves the pad into the contraction's dispatch, where the padded K tile "
+      "is filled on the core (AMDAIEResolvePadSlices).">,
+    Option<"inDispatchPadMinM", "in-dispatch-pad-min-m", "int64_t", /*default=*/"0",
+      "Experiment: only pad in the dispatch when M is at least this. VGG16's "
+      "conv4 (M = 784) with its epilogue on the NPU hits the per-party BD "
+      "split limit of AMDAIELowerToAIE (the weight's party dim is not the "
+      "outermost one).">
+  ];
 }
 
 def AMDAIELimitFusedInputs :
@@ -205,6 +222,34 @@ def AMDAIELimitFusedInputs :
   let summary = "Do not fuse into an NPU contraction's dispatch the elementwise op that would take its streamed tensor inputs past the core tile's input DMA channels; runs after AMDAIEFoldBiasIntoReduction.";
   let constructor =
       "mlir::iree_compiler::AMDAIE::createAMDAIELimitFusedInputsPass()";
+}
+
+def AMDAIEPadRootContractions :
+    Pass<"iree-amdaie-pad-root-contractions", "ModuleOp"> {
+  let summary = "Before dispatch region formation, pad the M, N and K dims of an NPU contraction root (and the M / N dims of its fused elementwise epilogue) to the target's tile multiples, and crop the result back to its logical shape; runs after AMDAIELimitFusedInputs.";
+  let constructor =
+      "mlir::iree_compiler::AMDAIE::createAMDAIEPadRootContractionsPass()";
+  let options = [
+    Option<"axes", "axes", "std::string", /*default=*/"\"mnk\"",
+      "The contraction dims padded here, a subset of \"mnk\". A root that "
+      "needs another dim padded is left to the Flow pad pass.">,
+    Option<"reusePadded", "reuse-padded", "bool", /*default=*/"false",
+      "Optimization: when an operand grown along M / N only is the crop of a "
+      "tensor that already has the padded size, read that tensor (its padded "
+      "rows only reach cropped rows) instead of copying the crop into a new "
+      "padded tensor.">,
+    Option<"reuseZeroPadded", "reuse-zero-padded", "bool", /*default=*/"false",
+      "Read the padded tensor a crop comes from, as with reuse-padded, but "
+      "only when its padded part is provably zero (zero-padded inputs, a zero "
+      "init and a body that keeps zeros zero), so the operand reads the zeros "
+      "a copy into a zero fill would give; any dim, K included.">,
+    Option<"reuseLimit", "reuse-limit", "int", /*default=*/"-1",
+      "Experiment: reuse at most this many padded tensors, in walk order "
+      "(-1: no limit).">,
+    Option<"emitRemarks", "emit-remarks", "bool", /*default=*/"false",
+      "Emit a remark on each misaligned NPU contraction saying how it was "
+      "padded, or why it was left to the Flow pad pass.">
+  ];
 }
 
 def AMDAIEPlanColumns :
@@ -241,7 +286,7 @@ def AMDAIEShiftColumns :
 }
 
 def AMDAIELiftCoreConstants :
-    Pass<"iree-amdaie-lift-core-constants", "ModuleOp"> {
+    Pass<"iree-amdaie-lift-core-constants-to-data", "ModuleOp"> {
   let summary = "Move the i64 constants of each AIE core marked amdaie.lift (requantization multipliers and shifts) into a buffer in its data memory (amdaie.lifted_values), loaded at the start of every run, so that dispatches differing only in such constants get the same core code.";
   let dependentDialects = ["::mlir::memref::MemRefDialect"];
   let constructor =
@@ -627,6 +672,18 @@ def AMDAIEFuseFillIntoForall :
     InterfacePass<"iree-amdaie-fuse-fill-into-forall", "mlir::FunctionOpInterface"> {
   let summary = "Fuse the linalg.fill into the forall loops.";
   let constructor = "mlir::iree_compiler::AMDAIE::createAMDAIEFuseFillIntoForallPass()";
+}
+
+def AMDAIESinkPadIntoDispatches :
+    Pass<"iree-amdaie-sink-pad-into-dispatches", "ModuleOp"> {
+  let summary = "Move a constant pad dispatch (an in-dispatch K-fold pad) into the NPU dispatches that read its result: they read the unpadded tensor and pad it after their load.";
+  let constructor = "mlir::iree_compiler::AMDAIE::createAMDAIESinkPadIntoDispatchesPass()";
+}
+
+def AMDAIEResolvePadSlices :
+    InterfacePass<"iree-amdaie-resolve-pad-slices", "mlir::FunctionOpInterface"> {
+  let summary = "Resolve each slice of a constant tensor.pad (a K-folded contraction operand) into a slice of its source or a constant fill, after the reduction loop is peeled; a padded K tile becomes a fill of a local buffer of its own instead of data movement.";
+  let constructor = "mlir::iree_compiler::AMDAIE::createAMDAIEResolvePadSlicesPass()";
 }
 
 def AMDAIEFuseProducerIntoLoop :

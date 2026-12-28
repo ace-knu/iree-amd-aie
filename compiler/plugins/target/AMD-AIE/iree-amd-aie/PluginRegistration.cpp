@@ -106,12 +106,31 @@ struct AMDAIESession
           AMDAIE::createAMDAIEAnnotateRootDevicesPass(rootOptions));
       // NPU-only preprocessing, now that the roots have a device: fold the
       // bias of a contraction into K so its dispatch reads two tensors.
-      if (options.rootPlacementFoldBias)
-        passManager.addPass(AMDAIE::createAMDAIEFoldBiasIntoReductionPass());
+      if (options.rootPlacementFoldBias) {
+        AMDAIE::AMDAIEFoldBiasIntoReductionOptions foldOptions;
+        foldOptions.standalonePad = options.rootPlacementFoldBiasStandalonePad;
+        foldOptions.inDispatchPad = options.rootPlacementFoldBiasInDispatch;
+        foldOptions.inDispatchPadMinM =
+            options.rootPlacementFoldBiasInDispatchMinM;
+        passManager.addPass(
+            AMDAIE::createAMDAIEFoldBiasIntoReductionPass(foldOptions));
+      }
       // What is still read on top of the operands (e.g. a residual) must fit
       // the core tile's input channels; the op that does not stays out of
       // the NPU dispatch.
       passManager.addPass(AMDAIE::createAMDAIELimitFusedInputsPass());
+      // Pad the NPU contractions now that their fused group is settled, so
+      // no host pad / crop dispatch is formed around them.
+      if (!options.rootPadAxes.empty()) {
+        AMDAIE::AMDAIEPadRootContractionsOptions padOptions;
+        padOptions.axes = options.rootPadAxes;
+        padOptions.reusePadded = options.rootPadReusePadded;
+        padOptions.reuseZeroPadded = options.rootPadReuseZeroPadded;
+        padOptions.reuseLimit = options.rootPadReuseLimit;
+        padOptions.emitRemarks = options.rootPadRemarks;
+        passManager.addPass(
+            AMDAIE::createAMDAIEPadRootContractionsPass(padOptions));
+      }
     }
   }
 
@@ -138,6 +157,10 @@ struct AMDAIESession
     placementOptions.useRootAnnotations = !options.rootPlacement.empty();
     passManager.addPass(
         AMDAIE::createAMDAIEAssignDeviceAffinitiesPass(placementOptions));
+    // An in-dispatch K-fold pad formed a host dispatch of its own: move it into
+    // the NPU dispatches reading it. No-op without such a pad.
+    if (options.rootPlacementFoldBiasInDispatch)
+      passManager.addPass(AMDAIE::createAMDAIESinkPadIntoDispatchesPass());
     // Fold a constant bias fused into an NPU contraction dispatch into K, so
     // the dispatch keeps two inputs (then padded like any other K below).
     // No-op without such a dispatch.

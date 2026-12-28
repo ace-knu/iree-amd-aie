@@ -15,6 +15,7 @@
 #include "iree/compiler/Codegen/Utils/Utils.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include <functional>
@@ -203,6 +204,29 @@ class ParameterSetting {
         K(K) {}
 };
 
+/// The K extent before padding of a contraction operand that is a constant
+/// high pad along its (single) K dim and nothing else, if there is one.
+static std::optional<int64_t> getUnpaddedK(linalg::LinalgOp linalgOp) {
+  FailureOr<linalg::ContractionDimensions> dims =
+      linalg::inferContractionDims(linalgOp);
+  if (failed(dims) || dims->k.size() != 1) return std::nullopt;
+  for (OpOperand *operand : linalgOp.getDpsInputOperands()) {
+    auto padOp = operand->get().getDefiningOp<tensor::PadOp>();
+    if (!padOp || !padOp.getSourceType().hasStaticShape()) continue;
+    std::optional<unsigned> kPos =
+        linalgOp.getMatchingIndexingMap(operand).getResultPosition(
+            getAffineDimExpr(dims->k.front(), linalgOp.getContext()));
+    if (!kPos) continue;
+    SmallVector<int64_t> high = llvm::to_vector(padOp.getStaticHigh());
+    bool onlyK = llvm::all_of(llvm::enumerate(high), [&](auto it) {
+      return it.index() == *kPos ? it.value() > 0 : it.value() == 0;
+    });
+    if (onlyK && llvm::all_of(padOp.getMixedLowPad(), isZeroInteger))
+      return padOp.getSourceType().getDimSize(*kPos);
+  }
+  return std::nullopt;
+}
+
 FailureOr<ParameterSetting> ParameterSetting::create(
     linalg::LinalgOp linalgOp, bool isObjectFifo, AMDAIEDeviceModel deviceModel,
     uint32_t numRows, uint32_t numCols, uint32_t stackSize,
@@ -364,6 +388,14 @@ FailureOr<ParameterSetting> ParameterSetting::create(
                      static_cast<int>(K))
           : maxL0SizeK;
 
+  // An operand padded along K inside the dispatch (an in-dispatch K-fold pad,
+  // see AMDAIEResolvePadSlices): every K tile must lie either in the operand
+  // or in the padding, so the tile divides the unpadded K as well.
+  if (std::optional<int64_t> unpaddedK = getUnpaddedK(linalgOp)) {
+    int64_t common = std::gcd(*unpaddedK, static_cast<int64_t>(K));
+    if (common % k0Pack != 0)
+      k0Pack = findLargestFactor(common, k0Pack, k1Pack);
+  }
   return ParameterSetting(M0, N0, K0, m0Pack, n0Pack, k0Pack, m1Pack, n1Pack,
                           k1Pack, M, N, K);
 }

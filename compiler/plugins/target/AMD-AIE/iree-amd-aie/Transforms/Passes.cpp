@@ -154,6 +154,10 @@ void addPeelAndFusePasses(OpPassManager &funcPassManager) {
   // Fuse fill op into the first inner forall loop
   funcPassManager.addPass(createAMDAIEFuseFillIntoForallPass());
 
+  // Resolve the slices of a K-folded operand's pad: tiles of the operand
+  // proper, and a padded K tile filled on the core.
+  funcPassManager.addPass(createAMDAIEResolvePadSlicesPass());
+
   // Fuse unpack/elementwise consumer ops into the last inner forall loop
   funcPassManager.addPass(createAMDAIEFuseConsumerIntoLoopPass());
 

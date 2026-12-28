@@ -37,7 +37,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/DialectResourceBlobManager.h"
 
-#define DEBUG_TYPE "iree-amdaie-lift-core-constants"
+#define DEBUG_TYPE "iree-amdaie-lift-core-constants-to-data"
 
 namespace mlir::iree_compiler::AMDAIE {
 

@@ -109,6 +109,7 @@ iree_lit_test_suite(
     "pad.mlir"
     "pad_contraction_dispatches.mlir"
     "pad_pooling_dispatches.mlir"
+    "pad_root_contractions.mlir"
     "peel_for_loop.mlir"
     "propagate_data_layout.mlir"
     "remove_memory_space.mlir"

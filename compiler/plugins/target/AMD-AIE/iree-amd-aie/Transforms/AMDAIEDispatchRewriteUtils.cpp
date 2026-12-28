@@ -219,6 +219,38 @@ DenseElementsAttr getConstantValue(Value v, IREE::Util::GlobalOp *global) {
   return attr ? attr.reshape(type) : DenseElementsAttr();
 }
 
+/// Returns `attr` zero-padded at the high end of each dim to `dstShape`. Null
+/// if it is splat or its elements are not byte-sized.
+DenseElementsAttr padWithZeros(DenseElementsAttr attr,
+                                      ArrayRef<int64_t> dstShape) {
+  auto type = cast<RankedTensorType>(attr.getType());
+  Type elemType = type.getElementType();
+  if (attr.isSplat() || type.getRank() == 0 || !elemType.isIntOrFloat() ||
+      elemType.getIntOrFloatBitWidth() % 8 != 0)
+    return {};
+  int64_t elemBytes = elemType.getIntOrFloatBitWidth() / 8;
+  ArrayRef<int64_t> srcShape = type.getShape();
+  int64_t rank = type.getRank();
+  int64_t rowBytes = srcShape.back() * elemBytes;
+  int64_t numRows = type.getNumElements() / srcShape.back();
+  // Zero bits are a zero of every int and float type; copy each innermost
+  // source row to its place in the larger result.
+  ArrayRef<char> src = attr.getRawData();
+  SmallVector<char> dst(ShapedType::getNumElements(dstShape) * elemBytes, 0);
+  for (int64_t r = 0; r < numRows; ++r) {
+    int64_t rem = r, dstRow = 0, stride = 1;
+    for (int64_t d = rank - 2; d >= 0; --d) {
+      dstRow += (rem % srcShape[d]) * stride;
+      rem /= srcShape[d];
+      stride *= dstShape[d];
+    }
+    llvm::copy(src.slice(r * rowBytes, rowBytes),
+               dst.begin() + dstRow * dstShape.back() * elemBytes);
+  }
+  return DenseElementsAttr::getFromRawBuffer(
+      RankedTensorType::get(dstShape, elemType), dst);
+}
+
 Value createReplacementConstant(
     IRRewriter &rewriter, ModuleOp module, Location loc, StringRef name,
     DenseElementsAttr value, IREE::Util::GlobalOp source,

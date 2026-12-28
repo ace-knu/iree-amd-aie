@@ -25,9 +25,9 @@
 //     once;
 //   - the activation is produced by a linalg op, possibly behind reshapes that
 //     keep K a dimension of its own: the pad goes right after that op and
-//     joins its dispatch; or its K is several dims merged by a collapse_shape
-//     (an im2col convolution): the pad is a host dispatch of its own, in place
-//     of the epilogue dispatch the bias kept on the host (`padPlacement`).
+//     joins its dispatch; or, with `standalone-pad`, its K is several dims
+//     merged by a collapse_shape (an im2col convolution): the pad is a host
+//     dispatch of its own (`padPlacement`).
 //     Otherwise (a function argument, ...) the pad would be a dispatch of its
 //     own that saves none, and the bias is not folded. The producer must not
 //     itself end up in a dispatch on the contraction's device (e.g. FC1's
@@ -259,6 +259,7 @@ struct Candidate {
   // The activation's ones pad is a host dispatch of its own (see
   // `padPlacement`).
   bool standalonePad = false;
+  bool inDispatchPad = false;
   // For each bias dim, the contraction loop it varies with.
   SmallVector<unsigned> biasLoops;
   bool isInteger;
@@ -726,12 +727,13 @@ static Placement placementOf(Operation *op, Attribute device, int depth = 0) {
 ///   epilogue feeding FC2): the pad would then be part of an NPU dispatch,
 ///   which the NPU codegen does not handle.
 /// - `Standalone`: `dim` is several dims merged by a collapse_shape (the K of
-///   an im2col convolution, kh * kw * C): there is no dim of the producer to
-///   grow, and growing it inside the producer's dispatch makes the host
-///   recompute every element's position with a div/mod (VGG16's im2col
-///   dispatches 13 -> 37 ms, `feature/k1-fold` 3bad9591). The pad is a host
-///   dispatch of its own; it takes the place of the epilogue dispatch the
-///   bias kept on the host, so the dispatch count stays.
+///   an im2col convolution, kh * kw * C, or attention heads merged before the
+///   output projection): there is no dim of the producer to grow, and growing
+///   it inside the producer's dispatch makes the host recompute every
+///   element's position with a div/mod (VGG16's im2col dispatches 13 -> 37 ms,
+///   `feature/k1-fold` 3bad9591). The pad is a host dispatch of its own that
+///   copies the whole activation. Only with `standalone-pad`: it costs more
+///   than the fold saves (VGG16 int8 55.1 -> 67 ms, BERT int8 +1.6 ms).
 /// Otherwise (a function argument, ...) the pad would be a dispatch of its own
 /// that saves none, and the bias is not folded.
 enum class PadPlacement { Producer, Standalone };
@@ -760,15 +762,18 @@ static std::optional<PadPlacement> padPlacement(Value value, int64_t dim,
 /// on the contraction's device only, as it exists for that device). A
 /// `standalone` pad is not marked: it forms a host dispatch of its own.
 static Value padWithOnes(RewriterBase &rewriter, Value value, int64_t dim,
-                         int64_t rows, Attribute device, bool standalone) {
+                         int64_t rows, Attribute device, bool standalone,
+                         bool inDispatch) {
   auto type = cast<RankedTensorType>(value.getType());
   SmallVector<int64_t> shape(type.getShape());
   shape[dim] += rows;
   auto paddedType = RankedTensorType::get(shape, type.getElementType());
-  if (auto reshape = getReshapeKeepingDim(value, dim)) {
+  auto reshape = getReshapeKeepingDim(value, dim);
+  if (reshape && !inDispatch) {
     Operation *reshapeOp = reshape->first;
     Value source = padWithOnes(rewriter, reshapeOp->getOperand(0),
-                               reshape->second, rows, device, standalone);
+                               reshape->second, rows, device, standalone,
+                               /*inDispatch=*/false);
     rewriter.setInsertionPointAfterValue(source);
     if (auto expand = dyn_cast<tensor::ExpandShapeOp>(reshapeOp))
       return tensor::ExpandShapeOp::create(rewriter, expand.getLoc(),
@@ -789,7 +794,7 @@ static Value padWithOnes(RewriterBase &rewriter, Value value, int64_t dim,
           : TypedAttr(rewriter.getFloatAttr(elementType, 1.0)));
   auto pad = tensor::createPadHighOp(paddedType, value, one, /*nofold=*/false,
                                      loc, rewriter);
-  if (!standalone) {
+  if (!standalone && !inDispatch) {
     pad->setAttr("dispatch_creation.fusable_devices",
                  rewriter.getArrayAttr({device}));
   }
@@ -800,6 +805,10 @@ class AMDAIEFoldBiasIntoReductionPass
     : public impl::AMDAIEFoldBiasIntoReductionBase<
           AMDAIEFoldBiasIntoReductionPass> {
  public:
+  AMDAIEFoldBiasIntoReductionPass() = default;
+  AMDAIEFoldBiasIntoReductionPass(
+      const AMDAIEFoldBiasIntoReductionOptions &options)
+      : AMDAIEFoldBiasIntoReductionBase(options) {}
   void runOnOperation() override;
 };
 
@@ -814,11 +823,34 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
     if (matchCandidate(op, c)) candidates.push_back(std::move(c));
   });
 
-  llvm::erase_if(candidates, [](Candidate &c) {
+  const int64_t kTile = getPackPeelReductionTile(/*kPackScaleL1=*/1);
+  llvm::erase_if(candidates, [&](Candidate &c) {
+    if (inDispatchPad) {
+      auto type = cast<RankedTensorType>(
+          c.contraction.getDpsInputOperand(c.activationIdx)->get().getType());
+      auto weightType = cast<RankedTensorType>(
+          c.contraction.getDpsInputOperand(c.weightIdx)->get().getType());
+      // Not for a GEMV (M = 1), whose pipeline has no peeled K loop, nor for M
+      // or N off the instruction size, which AMDAIEPadContractionDispatches
+      // pads on the host (it does not handle a pad inside the dispatch).
+      int64_t m = type.hasStaticShape()
+                      ? type.getNumElements() / type.getDimSize(c.activationKDim)
+                      : 1;
+      int64_t n = weightType.hasStaticShape()
+                      ? weightType.getNumElements() /
+                            weightType.getDimSize(c.weightKDim)
+                      : 1;
+      if (m > 1 && m % 8 == 0 && n % 8 == 0 && m >= inDispatchPadMinM &&
+          type.getDimSize(c.activationKDim) % kTile == 0) {
+        c.inDispatchPad = true;
+        return false;
+      }
+    }
     std::optional<PadPlacement> placement = padPlacement(
         c.contraction.getDpsInputOperand(c.activationIdx)->get(),
         c.activationKDim, c.contraction->getAttr(kRootDevice));
     if (!placement) return true;
+    if (*placement == PadPlacement::Standalone && !standalonePad) return true;
     c.standalonePad = *placement == PadPlacement::Standalone;
     return false;
   });
@@ -832,11 +864,31 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
             c.activationKDim};
     rowsPerActivation[key] = std::max(rowsPerActivation[key], c.rows);
   }
-  // Round K + B up to the reduction tile.
-  const int64_t kTile = getPackPeelReductionTile(/*kPackScaleL1=*/1);
+  // Round K + B up to the reduction tile. An in-dispatch pad is a whole
+  // number of K tiles instead, of the largest tile (a multiple of the
+  // reduction tile, at most 128) that divides K: the backend then tiles K by
+  // it (KernelDispatch keeps the tile a divisor of the unpadded K), so the
+  // padding costs one K iteration and every tile is either the activation or
+  // padding.
+  llvm::DenseSet<Key> inDispatchKeys;
+  for (Candidate &c : candidates)
+    if (c.inDispatchPad)
+      inDispatchKeys.insert(
+          {c.contraction.getDpsInputOperand(c.activationIdx)->get(),
+           c.activationKDim});
   for (auto &[key, rows] : rowsPerActivation) {
     int64_t k =
         cast<RankedTensorType>(key.first.getType()).getDimSize(key.second);
+    if (inDispatchKeys.contains(key)) {
+      int64_t tile = kTile;
+      for (int64_t t = 128; t >= kTile; t -= kTile)
+        if (k % t == 0) {
+          tile = t;
+          break;
+        }
+      rows = (rows + tile - 1) / tile * tile;
+      continue;
+    }
     rows = (k + rows + kTile - 1) / kTile * kTile - k;
   }
   // Then the largest padded K among contractions of the same shape.
@@ -874,7 +926,7 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
     if (!padded)
       padded = padWithOnes(rewriter, activation, c.activationKDim, rows,
                            c.contraction->getAttr(kRootDevice),
-                           c.standalonePad);
+                           c.standalonePad, c.inDispatchPad);
     if (failed(rewrite(rewriter, c, rows, padded))) {
       c.contraction->emitError("fold-bias-into-reduction: cannot read weight");
       return signalPassFailure();
@@ -884,8 +936,9 @@ void AMDAIEFoldBiasIntoReductionPass::runOnOperation() {
 
 }  // namespace
 
-std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass() {
-  return std::make_unique<AMDAIEFoldBiasIntoReductionPass>();
+std::unique_ptr<Pass> createAMDAIEFoldBiasIntoReductionPass(
+    AMDAIEFoldBiasIntoReductionOptions options) {
+  return std::make_unique<AMDAIEFoldBiasIntoReductionPass>(options);
 }
 
 }  // namespace mlir::iree_compiler::AMDAIE
